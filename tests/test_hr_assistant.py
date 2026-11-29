@@ -90,3 +90,44 @@ def test_groq_agent_uses_groq_specific_configuration(monkeypatch):
     assert agent.api_key == "gsk-test"
     assert agent.model == "test-model"
     assert agent.base_url == "https://api.groq.com/openai/v1"
+
+
+def _agent_with_transcriber(monkeypatch, create):
+    monkeypatch.setenv("GROQ_API_KEY", "gsk-test")
+    agent = SothemaHRAgent()
+    agent._client = SimpleNamespace(audio=SimpleNamespace(transcriptions=SimpleNamespace(create=create)))
+    return agent
+
+
+def test_dictation_uses_whisper_with_language_hint(monkeypatch):
+    calls = []
+
+    def create(**kwargs):
+        calls.append(kwargs)
+        return SimpleNamespace(text="  Trouve un ingénieur qualité BPF à Casablanca. ")
+
+    agent = _agent_with_transcriber(monkeypatch, create)
+    assert agent.transcribe(b"RIFF....", "dictee.wav", language="fr") == {
+        "text": "Trouve un ingénieur qualité BPF à Casablanca."}
+    assert calls[0]["model"] == "whisper-large-v3-turbo"
+    assert calls[0]["language"] == "fr"
+    assert calls[0]["file"] == ("dictee.wav", b"RIFF....")
+    assert "BPF" in calls[0]["prompt"]
+    agent.transcribe(b"RIFF....", language=None)
+    assert "language" not in calls[1]  # automatic French/English detection
+
+
+def test_dictation_errors_are_short_and_safe(monkeypatch):
+    def create(**_kwargs):
+        error = RuntimeError("account details")
+        error.status_code = 429
+        raise error
+
+    agent = _agent_with_transcriber(monkeypatch, create)
+    assert agent.transcribe(b"x") == {"error": "Transcription indisponible (429)."}
+    assert agent.transcribe(b"") == {"error": "Aucun son enregistré."}
+    assert "25 Mo" in agent.transcribe(b"x" * (25 * 1024 * 1024 + 1))["error"]
+    silent = _agent_with_transcriber(monkeypatch, lambda **_k: SimpleNamespace(text="  "))
+    assert silent.transcribe(b"x") == {"error": "Aucune parole détectée."}
+    monkeypatch.delenv("GROQ_API_KEY", raising=False)
+    assert "GROQ_API_KEY" in SothemaHRAgent().transcribe(b"x")["error"]
