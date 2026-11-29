@@ -52,16 +52,20 @@ INSTRUCTIONS = (
 
 
 def _setting(name: str, default: str = "") -> str:
-    """NACE_* environment variables first, then the [nace] section of Streamlit secrets."""
+    """Read NACE_* environment variables, then [nace] or the shared [ai] section."""
     value = os.getenv(f"NACE_{name.upper()}", "").strip()
     if value:
         return value
     try:
         import streamlit as st
-        section = st.secrets.get("nace", {})
-        return str(section.get(name, default) or default).strip()
+        for section_name in ("nace", "ai", "AI"):
+            section = st.secrets.get(section_name, {})
+            value = section.get(name) or section.get(name.upper())
+            if value:
+                return str(value).strip()
     except Exception:
-        return default
+        pass
+    return default
 
 
 class NaceError(RuntimeError):
