@@ -1,8 +1,18 @@
 # AI Models in Smart Resume Analyzer
 
-Smart Resume Analyzer uses advanced AI models to provide detailed analysis and feedback on your resume. This document explains the AI models integrated into the application and how they work.
+SothemIA uses optional external models for structured CV profile extraction and keeps the Groq integration dedicated to the recruiter chat assistant. This document explains the supported providers and how they work.
 
 ## Available AI Models
+
+### Profile extraction providers
+
+The import pipeline sends locally extracted CV text to the first configured provider, in this order:
+
+1. OpenAI or an OpenAI-compatible endpoint such as OpenRouter/Laguna (`OPENAI_API_KEY` or `OPENROUTER_API_KEY`)
+2. Anthropic Claude (`ANTHROPIC_API_KEY`)
+3. Google Gemini (`GOOGLE_API_KEY`)
+
+The response is parsed as JSON and every field is verified against the local source text before it is stored. Groq is not used by this pipeline.
 
 ### 1. Google Gemini
 

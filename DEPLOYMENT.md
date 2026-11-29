@@ -32,8 +32,9 @@ Follow the "Host the proof of concept" section of `README.md`: apply the migrati
 |---|---|
 | `[supabase] url`, `service_role_key`, `storage_bucket` (or `SOTHEMA_SUPABASE_*`) | Hosted storage. Server-only. |
 | `GROQ_API_KEY`, `GROQ_MODEL`, `GROQ_BASE_URL` (or `[groq]`) | SothemIA chat assistant (optional). The same key enables French/English voice dictation and interview analysis with Whisper (`GROQ_STT_MODEL`, default `whisper-large-v3-turbo`); browsers only allow the microphone over HTTPS. Interview recordings are converted and split with ffmpeg (installed by `packages.txt` and the Dockerfile); Groq's free tier limits the audio duration transcribed per hour. |
-| `NACE_API_KEY`, `NACE_BASE_URL` (or `[nace] api_key`) | Preferred CV profile extraction with Nace Document AI (optional). |
-| `OPENAI_API_KEY`, `OPENAI_MODEL` | Optional AI analysis, and profile extraction when Nace is not configured. |
+| `OPENAI_API_KEY`, `OPENAI_MODEL`, `OPENAI_BASE_URL` (or `OPENROUTER_API_KEY`, `OPENROUTER_MODEL`, `OPENROUTER_BASE_URL`) | Optional CV profile extraction through OpenAI or an OpenAI-compatible endpoint such as OpenRouter/Laguna. |
+| `ANTHROPIC_API_KEY`, `ANTHROPIC_MODEL` | Optional fallback CV profile extraction with Claude. |
+| `GOOGLE_API_KEY`, `GOOGLE_MODEL` | Optional fallback CV profile extraction with Gemini. |
 | `SOTHEMA_INGEST_API_TOKEN` | Bearer token for `ats_api.py`. |
 | `HOST`, `PORT` | Bind address of `ats_api.py` when run directly (defaults to `127.0.0.1:5000`). |
 

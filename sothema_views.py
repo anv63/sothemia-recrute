@@ -436,10 +436,9 @@ def role_from_option(job_roles, option):
 def ai_providers(app):
     ai = app.ai_analyzer
     return [
-        ("Nace (extraction du profil)", ai.nace.is_configured, "Document AI"),
         ("OpenAI", bool(getattr(ai, "openai_client", None)), getattr(ai, "openai_model", "")),
         ("Anthropic Claude", bool(getattr(ai, "anthropic_client", None)), getattr(ai, "anthropic_model", "")),
-        ("Google Gemini", bool(getattr(ai, "google_api_key", None)), ""),
+        ("Google Gemini", bool(getattr(ai, "google_api_key", None)), getattr(ai, "google_model", "")),
     ]
 
 
@@ -1149,7 +1148,7 @@ def _import_settings(app):
         use_ai = st.toggle("Extraire le profil avec l'IA", value=ai_ready, disabled=not ai_ready, key="import_ai",
                            help=(f"{ai.profile_extraction_provider} lit le CV ; seuls les champs retrouvés mot pour mot "
                                  "dans le texte source sont conservés." if ai_ready
-                                 else "Aucun service d'extraction (Nace ou OpenAI) n'est configuré sur ce serveur."))
+                                 else "Aucun service d'extraction (OpenAI, Anthropic ou Google) n'est configuré sur ce serveur."))
     return source, option, use_ai
 
 
