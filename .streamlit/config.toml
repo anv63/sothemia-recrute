@@ -40,7 +40,8 @@ toolbarMode = "minimal"
 showErrorDetails = "none"
 
 [server]
-maxUploadSize = 10
+# Raised for interview recordings (st.audio_input has no per-widget limit); CV uploads keep 10 MB per widget.
+maxUploadSize = 200
 runOnSave = false
 enableXsrfProtection = true
 

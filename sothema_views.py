@@ -349,6 +349,7 @@ def _fetch(terms, version):
             "domains": quality.domain_levels(raw_text),
             "evidence": quality.domain_evidence(raw_text),
             "photo": analysis.get("photo") or "",
+            "interviews": len(analysis.get("interviews") or []),
             "confidence_reasons": meta.get("confidence_reasons") or [],
             **facets,
         })
@@ -1041,9 +1042,10 @@ def _cv_panel(app, r):
             if st.button("Analyser avec SothemIA", icon=":material/auto_awesome:", type="primary", key="panel_ask"):
                 ask_sothemia(f"Présente le profil du candidat #{r['id']} : points forts étayés par le CV et points à "
                              "vérifier en entretien.")
-            if st.button("Entretien", icon=":material/record_voice_over:", key="panel_guide"):
-                ask_sothemia(f"Prépare un guide d'entretien structuré pour le candidat #{r['id']} "
-                             f"({role_line(r)}), avec séquences, signaux attendus et questions numérotées.")
+            interview_label = f"Entretien ({r['interviews']})" if r.get("interviews") else "Entretien"
+            if st.button(interview_label, icon=":material/mic:", key="panel_guide",
+                         help="Enregistrer un entretien et obtenir le rapport"):
+                goto("interview", id=r["id"])
         if st.button("Ouvrir le dossier complet", icon=":material/open_in_new:", type="tertiary", key="panel_full"):
             goto("dossier", id=r["id"])
 
@@ -1113,6 +1115,7 @@ def page_import(app):
             st.html(f'<div class="so-drop"><div class="so-drop-ico">{brand_img("nav-import", 28)}</div>'
                     f'<h3>Déposez vos CV ici</h3><p>PDF, Word ou image, jusqu\'à 10 Mo par fichier · import multiple accepté</p></div>')
             files = st.file_uploader("Déposer des CV", type=SUPPORTED_UPLOAD_EXTENSIONS, accept_multiple_files=True,
+                                     max_upload_size=MAX_UPLOAD_BYTES // (1024 * 1024),
                                      key=f"so_uploader_{st.session_state.uploader_round}", label_visibility="collapsed")
         if files:
             role_info, criteria = role_from_option(app.job_roles, option)
@@ -1389,10 +1392,8 @@ def page_dossier(app):
         st.download_button("CV original", original or b"", row["source_filename"], mime,
                            icon=":material/download:", key="dossier_download", disabled=not original,
                            on_click=lambda: store.log_event("original_downloaded", cid, None, actor()))
-        if st.button("Entretien", icon=":material/record_voice_over:", key=f"prep_interview_{cid}"):
-            ask_sothemia(f"Prépare un guide d'entretien structuré pour le candidat #{cid} "
-                         f"({row['target_role'] or 'poste non spécifié'}), avec séquences, signaux attendus et "
-                         "questions numérotées.")
+        if st.button("Entretien", icon=":material/mic:", key=f"prep_interview_{cid}"):
+            goto("interview", id=cid)
         if st.button("Retour", icon=":material/arrow_back:", key="dossier_back"):
             goto("cvtheque", id=cid)
 
@@ -1561,7 +1562,7 @@ def _dossier_criteria(app, row, raw_text, meta):
                 st.error(analysis.get("error") or "Analyse impossible.")
             else:
                 previous = parse_json(row["local_analysis_json"])
-                for keep in ("source", "ai_profile", "photo"):
+                for keep in ("source", "ai_profile", "photo", "interviews"):
                     if previous.get(keep):
                         analysis[keep] = previous[keep]
                 store.update_local_analysis(cid, analysis, score=int(analysis.get("ats_score") or 0),
