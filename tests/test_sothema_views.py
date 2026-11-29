@@ -1,7 +1,22 @@
 import streamlit as st
+import time
 
 from sothema_quality import domain_evidence, domain_levels
-from sothema_views import _matches, _profile_facets, csv_bytes, export_frame, password_problem, valid_email
+from sothema_views import _matches, _profile_facets, _run_with_timeout, csv_bytes, export_frame, password_problem, valid_email
+
+
+def test_storage_operation_timeout_returns_without_waiting_for_hung_request():
+    def hung_request():
+        time.sleep(0.5)
+
+    started = time.monotonic()
+    try:
+        _run_with_timeout(hung_request, timeout=0.02)
+    except TimeoutError:
+        pass
+    else:
+        raise AssertionError("hung storage operation unexpectedly completed")
+    assert time.monotonic() - started < 0.2
 
 
 def test_profile_facets_classify_human_fields():

@@ -6,6 +6,7 @@ fabricated on the client. Scores come from the local ResumeAnalyzer and stay adv
 import io
 import json
 import re
+import threading
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -37,6 +38,39 @@ SECTION_WEIGHTS = [
 SOURCES = ["Candidature spontanée", "Cooptation", "Annonce Sothema", "Rekrute", "LinkedIn", "Salon / école", "Autre"]
 _MD_SPECIAL = re.compile(r"([\\`*_{}\[\]<>#|$~:])")
 _FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+
+# Supabase's default HTTP timeout is long enough to make a completed model
+# response look like a permanently running extraction.  Keep these checks
+# bounded locally instead of changing the shared client options (which are
+# also used by the rest of the application).
+_DUPLICATE_CHECK_TIMEOUT_SECONDS = 15.0
+_EVENT_LOG_TIMEOUT_SECONDS = 5.0
+
+
+def _run_with_timeout(function, *args, timeout=_DUPLICATE_CHECK_TIMEOUT_SECONDS, **kwargs):
+    """Run one storage operation without allowing the UI thread to hang.
+
+    The worker is deliberately a daemon: an HTTP request that ignores its
+    timeout may finish later, but it cannot keep Streamlit's import step alive.
+    Exceptions raised by the operation are re-raised on the caller thread.
+    """
+    result = []
+    failure = []
+
+    def invoke():
+        try:
+            result.append(function(*args, **kwargs))
+        except Exception as exc:  # storage clients expose several exception types
+            failure.append(exc)
+
+    worker = threading.Thread(target=invoke, name="sothema-storage-check", daemon=True)
+    worker.start()
+    worker.join(max(0.0, float(timeout)))
+    if worker.is_alive():
+        raise TimeoutError(f"Storage operation exceeded {timeout:g}s")
+    if failure:
+        raise failure[0]
+    return result[0] if result else None
 
 
 _HUMAN_SECTORS = {
@@ -1169,7 +1203,11 @@ def prepare_file(app, filename, data, role_info, criteria_label, use_ai, say):
 
     def stop(kind, reason, steps):
         try:
-            store.log_event("ingestion_failed", details={"filename": name, "sha256": sha, "reason": reason}, actor=actor())
+            _run_with_timeout(
+                store.log_event, "ingestion_failed",
+                details={"filename": name, "sha256": sha, "reason": reason},
+                actor=actor(), timeout=_EVENT_LOG_TIMEOUT_SECONDS,
+            )
         except Exception:
             pass
         say(f":red[{md(reason)}]")
@@ -1225,13 +1263,29 @@ def prepare_file(app, filename, data, role_info, criteria_label, use_ai, say):
         else:
             profile_warning = result.get("error", "Extraction IA du profil indisponible.")
 
-    say("Contrôle des doublons…")
-    existing = store.find_by_fingerprint(sha)
+    say("Contrôle des doublons — empreinte du fichier…")
+    try:
+        existing = _run_with_timeout(store.find_by_fingerprint, sha)
+    except TimeoutError:
+        return stop("error", "Contrôle des doublons indisponible : le stockage ne répond pas dans le délai prévu. Réessayez.", 3)
+    except Exception:
+        return stop("error", "Contrôle des doublons impossible : vérifiez la connexion au stockage puis réessayez.", 3)
     if existing:
-        store.log_event("duplicate_rejected", existing, {"filename": name, "existing_id": existing}, actor())
+        try:
+            _run_with_timeout(store.log_event, "duplicate_rejected", existing,
+                              {"filename": name, "existing_id": existing}, actor(),
+                              timeout=_EVENT_LOG_TIMEOUT_SECONDS)
+        except Exception:
+            pass
         return {**base, "outcome": "duplicate", "candidate_id": existing, "steps": 4,
                 "message": f"Fichier identique au dossier {ref(existing)}."}
-    probable = store.find_by_email(analysis.get("email"))
+    say("Contrôle des doublons — e-mail…")
+    try:
+        probable = _run_with_timeout(store.find_by_email, analysis.get("email"))
+    except TimeoutError:
+        return stop("error", "Contrôle des doublons indisponible : le stockage ne répond pas dans le délai prévu. Réessayez.", 3)
+    except Exception:
+        return stop("error", "Contrôle des doublons impossible : vérifiez la connexion au stockage puis réessayez.", 3)
     meta = analysis["sothema"]
     return {**base, "outcome": "pending", "steps": 4, "data": data, "raw": raw, "analysis": analysis,
             "criteria": criteria_label, "probable": probable, "profile_warning": profile_warning,
