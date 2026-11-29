@@ -197,11 +197,35 @@ def admin_count():
         conn.close()
 
 
+MIGRATION_004_MESSAGE = ("La migration Supabase 004_roles_conversations.sql n'est pas appliquée : la gestion des rôles "
+                         "est désactivée et tous les comptes gardent les droits d'administrateur RH.")
+
+
+def roles_available():
+    """False on a Supabase project where migration 004 (account roles) has not been applied."""
+    if supabase_store.backend_name() != "supabase":
+        return True
+    try:
+        supabase_store.table("admin").select("role").limit(1).execute()
+        return True
+    except Exception as exc:
+        if supabase_store.is_missing_schema(exc):
+            return False
+        raise
+
+
 def list_admins():
     """Accounts as {email, created_at, role} dicts (never password hashes)."""
     if supabase_store.backend_name() == "supabase":
-        rows = supabase_store.rows(
-            supabase_store.table("admin").select("email,created_at,role").order("created_at").execute())
+        try:
+            rows = supabase_store.rows(
+                supabase_store.table("admin").select("email,created_at,role").order("created_at").execute())
+        except Exception as exc:
+            if not supabase_store.is_missing_schema(exc):
+                raise
+            # Before migration 004 every account had full rights.
+            rows = [dict(r, role="admin") for r in supabase_store.rows(
+                supabase_store.table("admin").select("email,created_at").order("created_at").execute())]
         return [{"email": r["email"], "created_at": r["created_at"], "role": r.get("role") or "recruteur"} for r in rows]
     conn = get_database_connection()
     try:
@@ -217,8 +241,14 @@ def admin_role(email):
     if not email:
         return None
     if supabase_store.backend_name() == "supabase":
-        rows = supabase_store.rows(supabase_store.table("admin").select("role").eq("email", email).limit(1).execute())
-        return (rows[0].get("role") or "recruteur") if rows else None
+        try:
+            rows = supabase_store.rows(supabase_store.table("admin").select("role").eq("email", email).limit(1).execute())
+            return (rows[0].get("role") or "recruteur") if rows else None
+        except Exception as exc:
+            if not supabase_store.is_missing_schema(exc):
+                raise
+            rows = supabase_store.rows(supabase_store.table("admin").select("id").eq("email", email).limit(1).execute())
+            return "admin" if rows else None
     conn = get_database_connection()
     try:
         row = conn.execute('SELECT role FROM admin WHERE lower(email) = ?', (email,)).fetchone()

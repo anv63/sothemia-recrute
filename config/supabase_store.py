@@ -87,6 +87,15 @@ def rows(response) -> list[dict[str, Any]]:
     return list(getattr(response, "data", None) or [])
 
 
+# Postgres / PostgREST codes for a column, table or function that does not exist yet.
+_MISSING_SCHEMA_CODES = {"42703", "42P01", "42883", "PGRST202", "PGRST204", "PGRST205"}
+
+
+def is_missing_schema(exc: Exception) -> bool:
+    """True when a Supabase call failed because a migration has not been applied."""
+    return str(getattr(exc, "code", "") or "") in _MISSING_SCHEMA_CODES
+
+
 def upload_original(object_key: str, data: bytes, content_type: str):
     bucket = client().storage.from_(storage_bucket())
     return bucket.upload(object_key, data, {"content-type": content_type, "upsert": False})
