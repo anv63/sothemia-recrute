@@ -444,6 +444,34 @@ def update_local_analysis(candidate_id, analysis, *, score, confidence, target_r
         connection.close()
 
 
+def set_photo(candidate_id, photo):
+    """Store (or clear) the display-only portrait thumbnail inside the local analysis JSON."""
+    if backend_name() == "supabase":
+        rows = supabase_store.rows(supabase_store.table("ats_candidates").select("local_analysis_json")
+                                   .eq("id", candidate_id).limit(1).execute())
+        if not rows:
+            return False
+        analysis = rows[0].get("local_analysis_json") or {}
+        if isinstance(analysis, str):
+            analysis = json.loads(analysis or "{}")
+        analysis["photo"] = photo or ""
+        supabase_store.table("ats_candidates").update({"local_analysis_json": analysis}).eq("id", candidate_id).execute()
+        return True
+    connection = conn()
+    try:
+        with connection:
+            row = connection.execute("SELECT local_analysis_json FROM ats_candidates WHERE id=?", (candidate_id,)).fetchone()
+            if not row:
+                return False
+            analysis = json.loads(row["local_analysis_json"] or "{}")
+            analysis["photo"] = photo or ""
+            connection.execute("UPDATE ats_candidates SET local_analysis_json=? WHERE id=?",
+                               (json.dumps(analysis, ensure_ascii=False), candidate_id))
+        return True
+    finally:
+        connection.close()
+
+
 def update_profile(candidate_id, analysis, *, full_name="", email="", phone="", summary="", actor=""):
     """Persist AI-verified profile fields without changing score or RH validation state."""
     now = _now()

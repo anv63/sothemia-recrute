@@ -6,6 +6,7 @@ through esc().
 """
 import base64
 import html
+import re
 from functools import lru_cache
 from pathlib import Path
 
@@ -42,6 +43,7 @@ AUDIT_LABELS = {
     "admin_deleted": "Compte supprimé",
     "admin_role_changed": "Rôle modifié",
     "password_changed": "Mot de passe modifié",
+    "photos_extracted": "Photos extraites des CV",
 }
 
 # Lucide icons (24px grid, stroke 1.5) used inside HTML fragments.
@@ -127,6 +129,14 @@ def initials(name, fallback="?"):
 
 def avatar(text, size="md"):
     return f'<span class="so-avatar {size}">{esc(text)}</span>'
+
+
+def candidate_avatar(row, size="md"):
+    """Candidate portrait extracted from the CV, or the initials when the CV has none."""
+    photo = row.get("photo") or ""
+    if isinstance(photo, str) and re.fullmatch(r"data:image/jpeg;base64,[A-Za-z0-9+/=]{100,200000}", photo):
+        return f'<img class="so-photo {size}" src="{photo}" alt="Photo du CV">'
+    return avatar(initials(row.get("name"), "?"), size)
 
 
 def tag(text, tone="neutral"):
@@ -351,8 +361,12 @@ header[data-testid="stHeader"] { left: 0 !important; right: 0 !important; width:
 .so-avatar { display: inline-grid; place-items: center; flex: none; border-radius: 6px; border: 1px solid var(--line);
   background: var(--surface); color: var(--navy); font-weight: 600; letter-spacing: -.01em; }
 .so-avatar.sm { width: 28px; height: 28px; font-size: 11px; }
-.so-avatar.md { width: 36px; height: 36px; font-size: 12px; }
+.so-avatar.md { width: 40px; height: 40px; font-size: 12px; }
 .so-avatar.lg { width: 52px; height: 52px; font-size: 15px; border-radius: 8px; }
+.so-photo { flex: none; object-fit: cover; border-radius: 6px; border: 1px solid var(--line); background: var(--surface); }
+.so-photo.sm { width: 36px; height: 45px; }
+.so-photo.md { width: 40px; height: 50px; }
+.so-photo.lg { width: 64px; height: 80px; border-radius: 8px; }
 .so-meter { display: inline-flex; gap: 3px; vertical-align: middle; }
 .so-meter i { width: 5px; height: 12px; border-radius: 1px; background: var(--surface); }
 .so-meter i.on { background: var(--sky); }

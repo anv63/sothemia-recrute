@@ -19,10 +19,10 @@ from config.database import (
     log_admin_action, roles_available, set_admin_role, update_admin_password, verify_admin,
 )
 from sothema_ui import (
-    AUDIT_LABELS, avatar, brand_img, card_head, confidence_badge, empty_state, esc, field_dot, human_size, icon,
+    AUDIT_LABELS, avatar, brand_img, candidate_avatar, card_head, confidence_badge, empty_state, esc, field_dot, human_size, icon,
     initials, label, level, meter, page_header, ref, review_badge, review_tag, score_badge, sparkline, tag,
 )
-from utils import document_extractor
+from utils import document_extractor, photo_extractor
 
 MAX_UPLOAD_BYTES = 10 * 1024 * 1024
 SESSION_IDLE_MINUTES = 30
@@ -348,6 +348,7 @@ def _fetch(terms, version):
             "source": analysis.get("source") or "",
             "domains": quality.domain_levels(raw_text),
             "evidence": quality.domain_evidence(raw_text),
+            "photo": analysis.get("photo") or "",
             "confidence_reasons": meta.get("confidence_reasons") or [],
             **facets,
         })
@@ -705,7 +706,7 @@ def _pipeline_card(rows, delays, avg_delay):
                         st.html('<div class="so-pipe-empty">Aucun dossier</div>')
                     for r in members[:2]:
                         with st.container(key=f"click-mini-{r['id']}"):
-                            st.html(f'<div class="so-mini"><div class="top">{avatar(initials(r["name"], "?"), "sm")}'
+                            st.html(f'<div class="so-mini"><div class="top">{candidate_avatar(r, "sm")}'
                                     f'<span class="so-mono">{esc(r["score"] if r["score"] is not None else "—")}</span></div>'
                                     f'<b>{esc(r["name"] or "Nom non détecté")}</b>'
                                     f'<span class="f">{esc(r["sector"] if r["sector"] != "À vérifier" else role_line(r))}</span></div>')
@@ -955,7 +956,7 @@ def _cv_table(rows, selected, compact=False):
             st.space("small")
         for r in items:
             cells = [
-                f'<div class="who">{avatar(initials(r["name"], "?"), "sm")}<div><b>{esc(r["name"] or "Nom non détecté")}</b>'
+                f'<div class="who">{candidate_avatar(r, "md")}<div><b>{esc(r["name"] or "Nom non détecté")}</b>'
                 f'<span>{esc(role_line(r))}</span></div></div>',
             ]
             if not compact:
@@ -991,7 +992,7 @@ def _cv_panel(app, r):
         head_l, head_r = st.columns([4, 1], vertical_alignment="center")
         head_l.html(f'<span class="so-mono">{ref(r["id"])}</span>')
         head_r.button(":material/close:", key="panel_close", type="tertiary", on_click=_close_panel, help="Fermer la fiche")
-        st.html(f'<div class="so-pn-id">{avatar(initials(r["name"], "?"), "lg")}<div><h2>{esc(r["name"] or "Nom non détecté")}</h2>'
+        st.html(f'<div class="so-pn-id">{candidate_avatar(r, "lg")}<div><h2>{esc(r["name"] or "Nom non détecté")}</h2>'
                 f'<div class="role">{esc(role_line(r))}</div>{review_tag(r["review"], store.REVIEW_LABELS)}</div></div>'
                 f'<div class="so-pn-grid">'
                 f'<div>{label("Ville")}<b>{icon("map-pin", 13) + " " if r["location"] else ""}{esc(r["location"] or "Non précisée")}</b></div>'
@@ -1202,6 +1203,9 @@ def prepare_file(app, filename, data, role_info, criteria_label, use_ai, say):
     if analysis.get("document_type") != "resume":
         return stop("rejected", f"Le document ne ressemble pas à un CV (type détecté : {analysis.get('document_type')}).", 2)
     profile_warning = None
+    photo = photo_extractor.extract_portrait(name, data)
+    if photo:
+        analysis["photo"] = photo
     if use_ai and app.ai_analyzer.profile_extraction_available:
         say(f"Extraction du profil par {app.ai_analyzer.profile_extraction_provider}, vérifiée contre le texte source…")
         result = app.ai_analyzer.extract_profile_from_document(
@@ -1557,7 +1561,7 @@ def _dossier_criteria(app, row, raw_text, meta):
                 st.error(analysis.get("error") or "Analyse impossible.")
             else:
                 previous = parse_json(row["local_analysis_json"])
-                for keep in ("source", "ai_profile"):
+                for keep in ("source", "ai_profile", "photo"):
                     if previous.get(keep):
                         analysis[keep] = previous[keep]
                 store.update_local_analysis(cid, analysis, score=int(analysis.get("ats_score") or 0),
@@ -1765,11 +1769,46 @@ def _settings_data():
         st.html("".join(_setting_row(name, "Disponible" if capabilities[key] else "Non installé : revue manuelle")
                         for key, name in (("pdftotext", "Texte PDF"), ("poppler", "Rendu des pages (Poppler)"),
                                           ("tesseract", "OCR (Tesseract)"))))
+    with st.container(border=True, key="card-set-photos"):
+        st.html(card_head("Photos des candidats"))
+        st.caption("Les nouveaux CV PDF et Word sont analysés à l'import. Ce traitement recherche la photo dans les "
+                   "dossiers importés avant cette fonction. La photo sert uniquement à l'affichage : elle n'entre ni "
+                   "dans le score, ni dans la recherche, ni dans les analyses IA.")
+        if st.button("Extraire les photos des dossiers existants", icon=":material/photo_camera:", key="photos_backfill"):
+            _backfill_photos()
     with st.container(border=True, key="card-set-purge"):
         st.html(card_head("Purge de la CVthèque"))
         st.caption("Supprime tous les dossiers et CV ; les comptes RH sont conservés.")
         if st.button("Purger tous les dossiers", icon=":material/delete_forever:", key="purge_cvtheque_btn"):
             confirm_purge_all()
+
+
+def _backfill_photos():
+    """Look for a portrait in every dossier never checked before (photo key absent)."""
+    pending = []
+    for row in store.list_candidates(""):
+        if "photo" not in parse_json(row["local_analysis_json"]) and (row["file_type"] or "") in ("pdf", "docx"):
+            pending.append(row["id"])
+    if not pending:
+        st.success("Tous les dossiers ont déjà été analysés.", icon=":material/check:")
+        return
+    found = 0
+    progress = st.progress(0.0, text=f"0 / {len(pending)} dossiers")
+    for index, cid in enumerate(pending, start=1):
+        row = store.get_candidate(cid)
+        try:
+            original = store.get_original_file(dict(row)) if row else None
+        except Exception:
+            original = None
+        if original:
+            photo = photo_extractor.extract_portrait(row["source_filename"] or f"cv.{row['file_type']}", original)
+            store.set_photo(cid, photo)
+            found += bool(photo)
+        progress.progress(index / len(pending), text=f"{index} / {len(pending)} dossiers")
+    store.log_event("photos_extracted", details={"count": len(pending), "found": found}, actor=actor())
+    _fetch.clear()
+    st.success(f"{plural(found, 'photo trouvée', 'photos trouvées')} sur {plural(len(pending), 'dossier')}.",
+               icon=":material/photo_camera:")
 
 
 def _backup_downloaded():
