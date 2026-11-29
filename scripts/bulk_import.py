@@ -214,13 +214,12 @@ def import_cvtheque(data_dir="data", max_workers=4, batch_size=50):
 
     batch_ats = []
     batch_audit = []
-    batch_legacy = []
 
     t_start = time.time()
     last_print_time = t_start
 
     def flush_batches():
-        nonlocal batch_ats, batch_audit, batch_legacy
+        nonlocal batch_ats, batch_audit
         if not batch_ats:
             return
         with conn:
@@ -240,17 +239,8 @@ def import_cvtheque(data_dir="data", max_workers=4, batch_size=50):
                 VALUES ('candidate_ingested', NULL, ?, ?, 'bulk_import')
             """, batch_audit)
 
-            # Insert into legacy resume_data table
-            cursor.executemany("""
-                INSERT INTO resume_data (
-                    name, email, phone, summary, target_role, target_category,
-                    education, experience, skills, template, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'Modern', ?)
-            """, batch_legacy)
-
         batch_ats.clear()
         batch_audit.clear()
-        batch_legacy.clear()
 
     print("\nStarting parallel processing...\n")
     processed_count = 0
@@ -306,20 +296,6 @@ def import_cvtheque(data_dir="data", max_workers=4, batch_size=50):
                 "category": res["category"],
             }, ensure_ascii=False)
             batch_audit.append((audit_details, now_iso))
-
-            # Prepare legacy resume_data
-            batch_legacy.append((
-                res["full_name"],
-                res["email"],
-                res["phone"],
-                res["summary"],
-                res["target_role"],
-                res["sector"],
-                json.dumps(res["education"], ensure_ascii=False),
-                json.dumps(res["experience"], ensure_ascii=False),
-                json.dumps(res["skills"], ensure_ascii=False),
-                now_iso,
-            ))
 
             inserted_count += 1
 

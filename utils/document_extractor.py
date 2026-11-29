@@ -536,10 +536,27 @@ def _docx_header_footer_lines(z: zipfile.ZipFile, page: int) -> list[SourceLine]
     return lines
 
 
+MAX_DOCX_ENTRY_BYTES = 25 * 1024 * 1024
+MAX_DOCX_TOTAL_BYTES = 60 * 1024 * 1024
+MAX_DOCX_ENTRIES = 2000
+
+
+def _guard_docx_archive(archive: zipfile.ZipFile) -> None:
+    """Reject zip bombs from the declared sizes before any member is decompressed."""
+    infos = archive.infolist()
+    if len(infos) > MAX_DOCX_ENTRIES:
+        raise ValueError("docx_too_many_entries")
+    if any(info.file_size > MAX_DOCX_ENTRY_BYTES for info in infos):
+        raise ValueError("docx_entry_too_large")
+    if sum(info.file_size for info in infos) > MAX_DOCX_TOTAL_BYTES:
+        raise ValueError("docx_archive_too_large")
+
+
 def extract_docx(filename: str, content: bytes, progress: Progress = None) -> ExtractionResult:
     result = ExtractionResult(Path(filename).name, "docx", page_count=1)
     try:
         with zipfile.ZipFile(io.BytesIO(content)) as archive:
+            _guard_docx_archive(archive)
             document = archive.read("word/document.xml")
             _notify(progress, "Lecture des paragraphes, tableaux et zones de texte DOCX")
             result.source_lines.extend(_docx_body_lines(document, 1, "docx_xml"))

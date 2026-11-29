@@ -24,10 +24,13 @@ The authoritative product is the Streamlit application in this repository. The `
 
 ```text
 app.py
-  └── Streamlit login gate and navigation
-      └── sothema_views.py
+  └── Streamlit login gate and navy top navigation (SothemIA design, Figma handoff 2026-11)
+      ├── sothema_ui.py                     design tokens, top bar, HTML fragments
+      ├── sothema_assistant.py              SothemIA chat (history, streamed answers, result cards)
+      │   └── utils/hr_agent.py + ats_tools.py   Groq tool calling on pseudonymised data
+      └── sothema_views.py                  dashboard, CVthèque, import, dossier, settings
           ├── utils/document_extractor.py   layout-aware PDF/DOCX extraction
-          ├── sothema_quality.py            fairness, confidence, evidence
+          ├── sothema_quality.py            fairness, confidence, evidence, skill domains
           ├── utils/resume_analyzer.py      local advisory scoring
           └── ats_store.py                  SQLite locally / Supabase Postgres + Storage when hosted
               ├── resume_data.db (local only, never committed)
@@ -36,8 +39,10 @@ app.py
 
 Important modules:
 
-- `app.py` — Streamlit entrypoint and active RH navigation.
-- `sothema_views.py` — dashboard, CVthèque, import, dossier, settings, audit, and review workflows.
+- `app.py` — Streamlit entrypoint, top navigation and session timeout.
+- `sothema_ui.py` — design system: colours, typography, top bar, tags, meters, skill levels, icons.
+- `sothema_assistant.py` — SothemIA chat page. The model only sees "candidat #id"; names and CV quotes in the result cards are read locally.
+- `sothema_views.py` — dashboard, CVthèque, import with HR validation, dossier, settings, audit, accounts and roles.
 - `utils/document_extractor.py` — PDF/DOCX/image extraction, column/table awareness, provenance, and OCR.
 - `sothema_quality.py` — protected-attribute exclusion, confidence, document signals, pseudonymization, evidence.
 - `utils/resume_analyzer.py` — existing local ATS-style advisory analyzer.
@@ -84,6 +89,16 @@ Open <http://127.0.0.1:8501>.
 
 On a fresh local database, the login page lets an authorized RH manager create the first administrator account. Passwords are stored as salted PBKDF2-SHA256 hashes. Do not put credentials in source files or GitHub.
 
+### Accounts, roles and sessions
+
+- **Administrateur RH** manages accounts (Paramètres → Utilisateurs et rôles), full exports, the audit export, purges and dossier deletion. At least one administrator always remains.
+- **Recruteur** imports, reviews and annotates dossiers and uses SothemIA, without account management or bulk exports.
+- Passwords need 12 characters with an uppercase letter and a digit. Five failed logins for an account within 15 minutes lock it for the rest of that window; the counter lives in the audit log, so a new browser session does not reset it. Sessions end after 30 minutes of inactivity.
+
+### Import workflow
+
+Each uploaded CV goes through reception, text extraction, structuring and duplicate control, then waits in the queue until an RH user clicks **Valider** (indexed) or **Rejeter** (nothing stored, rejection audited). Exports neutralise spreadsheet formulas coming from CV text.
+
 ## Host the proof of concept on Streamlit Community Cloud
 
 The hosted app uses Supabase for persistent ATS data because Community Cloud's local filesystem is not a durable database. The Streamlit server uses a **server-only service-role key**; it is never sent to the browser. SQLite remains the default for local development and tests when Supabase secrets are absent.
@@ -91,7 +106,7 @@ The hosted app uses Supabase for persistent ATS data because Community Cloud's l
 ### 1. Create and secure Supabase
 
 1. Create a private Supabase project in an appropriate region and save the database password securely.
-2. In Supabase **SQL Editor**, run migrations `001_initial.sql`, `002_profile_reextraction.sql`, then `003_image_cv_types.sql` in that order. This provisions the ATS schema, private `candidate-cvs` Storage bucket, and current image-file support.
+2. In Supabase **SQL Editor**, run migrations `001_initial.sql`, `002_profile_reextraction.sql`, `003_image_cv_types.sql`, then `004_roles_conversations.sql` in that order. This provisions the ATS schema, private `candidate-cvs` Storage bucket, image-file support, account roles and SothemIA conversation history.
 3. Confirm Storage shows `candidate-cvs` as **private**. Do not add public read policies or expose the service-role/secret key.
 4. Copy the project URL and the service-role key from Supabase API settings. Treat the latter like a database password.
 
@@ -126,6 +141,7 @@ After the first deployment, apply the additive SQL migrations in order in the Su
 
 1. [`supabase/migrations/002_profile_reextraction.sql`](supabase/migrations/002_profile_reextraction.sql) enables audited per-dossier profile re-extraction.
 2. [`supabase/migrations/003_image_cv_types.sql`](supabase/migrations/003_image_cv_types.sql) allows supported raster image types in ATS records and the still-private originals bucket.
+3. [`supabase/migrations/004_roles_conversations.sql`](supabase/migrations/004_roles_conversations.sql) adds account roles (existing accounts become administrators), last-administrator guards and the `ats_conversations` table for SothemIA history. **Apply it before deploying the November 2026 redesign**: the new settings and chat pages depend on it.
 
 Then deploy the updated application and API code. Confirm the hosting environment has Pillow, Tesseract, and the required language packs (`eng` and `fra`). The profile action and image uploads depend on both the code update and these migrations; no migration runs automatically from GitHub.
 

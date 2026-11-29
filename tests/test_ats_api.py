@@ -66,10 +66,67 @@ def test_bearer_token_allows_ai_analysis_route(client, monkeypatch):
     response = client.post(
         "/api/candidates/123/ai-analysis",
         headers={"Authorization": "Bearer test-secret-token"},
-        json={"provider": "test", "result": {"summary": "synthetic"}},
+        json={"provider": "local", "result": {"summary": "synthetic"}},
     )
     assert response.status_code == 200
-    assert saved[0] == (123, "test", {"summary": "synthetic"})
+    assert saved[0] == (123, "local", {"summary": "synthetic"})
+
+
+@pytest.mark.parametrize("payload,status", [
+    (["not", "an", "object"], 400),
+    ({"provider": "evil", "result": {}}, 400),
+    ({"provider": 7, "result": {}}, 400),
+    ({"provider": "x" * 500, "result": {}}, 400),
+    ({"provider": "openai", "result": ["list"]}, 400),
+    ({"provider": "openai", "result": {"blob": "x" * (70 * 1024)}}, 413),
+])
+def test_ai_analysis_validates_body(client, monkeypatch, payload, status):
+    monkeypatch.setenv("SOTHEMA_INGEST_API_TOKEN", "test-secret-token")
+    monkeypatch.setattr(ats_api, "get_candidate", lambda _candidate_id: {"id": 123})
+    saved = []
+    monkeypatch.setattr(ats_api, "save_ai_result", lambda *args: saved.append(args))
+    response = client.post("/api/candidates/123/ai-analysis",
+                           headers={"Authorization": "Bearer test-secret-token"}, json=payload)
+    assert response.status_code == status
+    assert saved == []
+
+
+def test_ai_analysis_rejects_non_json_body(client, monkeypatch):
+    monkeypatch.setenv("SOTHEMA_INGEST_API_TOKEN", "test-secret-token")
+    response = client.post("/api/candidates/123/ai-analysis",
+                           headers={"Authorization": "Bearer test-secret-token"}, data="plain text")
+    assert response.status_code == 400
+
+
+def test_request_body_over_limit_is_rejected_as_json(client, monkeypatch):
+    monkeypatch.setenv("SOTHEMA_INGEST_API_TOKEN", "test-secret-token")
+    assert ats_api.app.config["MAX_CONTENT_LENGTH"] == 11 * 1024 * 1024
+    response = client.post(
+        "/api/candidates/upload",
+        headers={"Authorization": "Bearer test-secret-token"},
+        data={"file": (io.BytesIO(b"%PDF" + b"0" * (12 * 1024 * 1024)), "cv.pdf")},
+        content_type="multipart/form-data",
+    )
+    assert response.status_code == 413
+    assert response.json["error"]
+
+
+def test_processing_errors_do_not_leak_internal_details(client, monkeypatch):
+    monkeypatch.setenv("SOTHEMA_INGEST_API_TOKEN", "test-secret-token")
+
+    def boom(*_args, **_kwargs):
+        raise RuntimeError("secret-path /srv/app/token=abc123")
+
+    monkeypatch.setattr(ats_api.document_extractor, "extract_document", boom)
+    response = client.post(
+        "/api/candidates/upload",
+        headers={"Authorization": "Bearer test-secret-token"},
+        data={"file": (io.BytesIO(b"%PDF-1.4 synthetic"), "cv.pdf")},
+        content_type="multipart/form-data",
+    )
+    assert response.status_code == 422
+    assert "secret" not in response.get_data(as_text=True)
+    assert "abc123" not in response.get_data(as_text=True)
 
 
 def test_authenticated_invalid_upload_keeps_validation_contract(client, monkeypatch):

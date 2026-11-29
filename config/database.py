@@ -4,12 +4,13 @@ import os
 import secrets
 import sqlite3
 from pathlib import Path
-from datetime import datetime
 
 from config import supabase_store
 
 # SOTHEMA_DB_PATH lets tests run against a scratch copy; production uses resume_data.db.
 DB_PATH = Path(os.environ.get('SOTHEMA_DB_PATH') or Path(__file__).resolve().parent.parent / 'resume_data.db')
+
+ROLES = {"admin": "Administrateur RH", "recruteur": "Recruteur"}
 
 
 def _hash_password(password):
@@ -35,197 +36,61 @@ def _verify_password(password, stored):
     return hmac.compare_digest(password, stored), True
 
 
+def _rpc_bool(result):
+    value = getattr(result, "data", False)
+    if isinstance(value, list):
+        value = value[0] if value else False
+    if isinstance(value, dict):
+        value = next(iter(value.values()), False)
+    return value is True or str(value).lower() == "true"
+
+
+def _log_event(action, details, actor):
+    import ats_store  # lazy: ats_store imports config at module load
+    ats_store.log_event(action, details=details, actor=actor)
+
+
 def get_database_connection():
-    """Create a connection to the legacy local SQLite database."""
+    """Create a connection to the local SQLite database."""
     if supabase_store.backend_name() == "supabase":
         raise supabase_store.SupabaseConfigurationError(
-            "Legacy resume-builder tables are disabled in Supabase ATS mode."
+            "Local SQLite access is disabled in Supabase ATS mode."
         )
     return sqlite3.connect(DB_PATH)
 
+
 def init_database():
-    """Initialize legacy tables only for local development."""
+    """Initialize account tables for local development."""
     if supabase_store.backend_name() == "supabase":
         return
     conn = get_database_connection()
-    cursor = conn.cursor()
-    
-    # Create resume_data table
-    cursor.execute('''
-    CREATE TABLE IF NOT EXISTS resume_data (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        name TEXT NOT NULL,
-        email TEXT NOT NULL,
-        phone TEXT NOT NULL,
-        linkedin TEXT,
-        github TEXT,
-        portfolio TEXT,
-        summary TEXT,
-        target_role TEXT,
-        target_category TEXT,
-        education TEXT,
-        experience TEXT,
-        projects TEXT,
-        skills TEXT,
-        template TEXT,
-        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-    )
-    ''')
-    
-    # Create resume_skills table
-    cursor.execute('''
-    CREATE TABLE IF NOT EXISTS resume_skills (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        resume_id INTEGER,
-        skill_name TEXT NOT NULL,
-        skill_category TEXT NOT NULL,
-        proficiency_score REAL,
-        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-        FOREIGN KEY (resume_id) REFERENCES resume_data (id)
-    )
-    ''')
-    
-    # Create resume_analysis table
-    cursor.execute('''
-    CREATE TABLE IF NOT EXISTS resume_analysis (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        resume_id INTEGER,
-        ats_score REAL,
-        keyword_match_score REAL,
-        format_score REAL,
-        section_score REAL,
-        missing_skills TEXT,
-        recommendations TEXT,
-        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-        FOREIGN KEY (resume_id) REFERENCES resume_data (id)
-    )
-    ''')
-    
-    # Create admin_logs table
-    cursor.execute('''
-    CREATE TABLE IF NOT EXISTS admin_logs (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        admin_email TEXT NOT NULL,
-        action TEXT NOT NULL,
-        timestamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-    )
-    ''')
-    
-    # Create admin table
-    cursor.execute('''
-    CREATE TABLE IF NOT EXISTS admin (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        email TEXT NOT NULL UNIQUE,
-        password TEXT NOT NULL,
-        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-    )
-    ''')
-    
-    conn.commit()
-    conn.close()
-
-def save_resume_data(data):
-    """Save resume data to database"""
-    conn = get_database_connection()
-    cursor = conn.cursor()
-    
     try:
-        personal_info = data.get('personal_info', {})
-        
-        cursor.execute('''
-        INSERT INTO resume_data (
-            name, email, phone, linkedin, github, portfolio,
-            summary, target_role, target_category, education, 
-            experience, projects, skills, template
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ''', (
-            personal_info.get('full_name', ''),
-            personal_info.get('email', ''),
-            personal_info.get('phone', ''),
-            personal_info.get('linkedin', ''),
-            personal_info.get('github', ''),
-            personal_info.get('portfolio', ''),
-            data.get('summary', ''),
-            data.get('target_role', ''),
-            data.get('target_category', ''),
-            str(data.get('education', [])),
-            str(data.get('experience', [])),
-            str(data.get('projects', [])),
-            str(data.get('skills', [])),
-            data.get('template', '')
-        ))
-        
-        conn.commit()
-        return cursor.lastrowid
-    except Exception as e:
-        print(f"Error saving resume data: {str(e)}")
-        conn.rollback()
-        return None
-    finally:
-        conn.close()
-
-def save_analysis_data(resume_id, analysis):
-    """Save resume analysis data"""
-    conn = get_database_connection()
-    cursor = conn.cursor()
-    
-    try:
-        cursor.execute('''
-        INSERT INTO resume_analysis (
-            resume_id, ats_score, keyword_match_score,
-            format_score, section_score, missing_skills,
-            recommendations
-        ) VALUES (?, ?, ?, ?, ?, ?, ?)
-        ''', (
-            resume_id,
-            float(analysis.get('ats_score', 0)),
-            float(analysis.get('keyword_match_score', 0)),
-            float(analysis.get('format_score', 0)),
-            float(analysis.get('section_score', 0)),
-            analysis.get('missing_skills', ''),
-            analysis.get('recommendations', '')
-        ))
-        
-        conn.commit()
-    except Exception as e:
-        print(f"Error saving analysis data: {str(e)}")
-        conn.rollback()
-    finally:
-        conn.close()
-
-def get_resume_stats():
-    """Get statistics about resumes"""
-    conn = get_database_connection()
-    cursor = conn.cursor()
-    
-    try:
-        # Get total resumes
-        cursor.execute('SELECT COUNT(*) FROM resume_data')
-        total_resumes = cursor.fetchone()[0]
-        
-        # Get average ATS score
-        cursor.execute('SELECT AVG(ats_score) FROM resume_analysis')
-        avg_ats_score = cursor.fetchone()[0] or 0
-        
-        # Get recent activity
-        cursor.execute('''
-        SELECT name, target_role, created_at 
-        FROM resume_data 
-        ORDER BY created_at DESC 
-        LIMIT 5
+        conn.execute('''
+        CREATE TABLE IF NOT EXISTS admin_logs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            admin_email TEXT NOT NULL,
+            action TEXT NOT NULL,
+            timestamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
         ''')
-        recent_activity = cursor.fetchall()
-        
-        return {
-            'total_resumes': total_resumes,
-            'avg_ats_score': round(avg_ats_score, 2),
-            'recent_activity': recent_activity
-        }
-    except Exception as e:
-        print(f"Error getting resume stats: {str(e)}")
-        return None
+        conn.execute('''
+        CREATE TABLE IF NOT EXISTS admin (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            email TEXT NOT NULL UNIQUE,
+            password TEXT NOT NULL,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            role TEXT NOT NULL DEFAULT 'recruteur'
+        )
+        ''')
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(admin)")}
+        if "role" not in columns:
+            # Accounts that predate roles keep full access.
+            conn.execute("ALTER TABLE admin ADD COLUMN role TEXT NOT NULL DEFAULT 'recruteur'")
+            conn.execute("UPDATE admin SET role = 'admin'")
+        conn.commit()
     finally:
         conn.close()
+
 
 def log_admin_action(admin_email, action):
     """Log admin login/logout actions."""
@@ -233,98 +98,34 @@ def log_admin_action(admin_email, action):
         supabase_store.rpc("ats_log_admin_action", {"p_email": admin_email.strip().lower(), "p_action": action})
         return
     conn = get_database_connection()
-    cursor = conn.cursor()
-    
     try:
-        cursor.execute('''
-        INSERT INTO admin_logs (admin_email, action)
-        VALUES (?, ?)
-        ''', (admin_email, action))
+        conn.execute('INSERT INTO admin_logs (admin_email, action) VALUES (?, ?)', (admin_email, action))
         conn.commit()
     except Exception as e:
         print(f"Error logging admin action: {str(e)}")
     finally:
         conn.close()
 
-def get_admin_logs():
-    """Get all admin login/logout logs"""
-    conn = get_database_connection()
-    cursor = conn.cursor()
-    
-    try:
-        cursor.execute('''
-        SELECT admin_email, action, timestamp
-        FROM admin_logs
-        ORDER BY timestamp DESC
-        ''')
-        return cursor.fetchall()
-    except Exception as e:
-        print(f"Error getting admin logs: {str(e)}")
-        return []
-    finally:
-        conn.close()
-
-def get_all_resume_data():
-    """Get all resume data for admin dashboard"""
-    conn = get_database_connection()
-    cursor = conn.cursor()
-    
-    try:
-        # Get resume data joined with analysis data
-        cursor.execute('''
-        SELECT 
-            r.id,
-            r.name,
-            r.email,
-            r.phone,
-            r.linkedin,
-            r.github,
-            r.portfolio,
-            r.target_role,
-            r.target_category,
-            r.created_at,
-            a.ats_score,
-            a.keyword_match_score,
-            a.format_score,
-            a.section_score
-        FROM resume_data r
-        LEFT JOIN resume_analysis a ON r.id = a.resume_id
-        ORDER BY r.created_at DESC
-        ''')
-        return cursor.fetchall()
-    except Exception as e:
-        print(f"Error getting resume data: {str(e)}")
-        return []
-    finally:
-        conn.close()
 
 def verify_admin(email, password):
     """Verify an admin and transparently upgrade legacy clear-text passwords."""
+    email = email.strip().lower()
     if supabase_store.backend_name() == "supabase":
-        rows = supabase_store.rows(supabase_store.table("admin").select("id,password").eq("email", email.strip().lower()).limit(1).execute())
+        rows = supabase_store.rows(supabase_store.table("admin").select("id,password").eq("email", email).limit(1).execute())
         if not rows:
             return False
         valid, legacy = _verify_password(password, rows[0].get("password"))
         if valid and legacy:
-            supabase_store.rpc("ats_update_admin_password", {
-                "p_email": email.strip().lower(), "p_password": _hash_password(password)
-            })
+            supabase_store.rpc("ats_update_admin_password", {"p_email": email, "p_password": _hash_password(password)})
         return valid
     conn = get_database_connection()
-    cursor = conn.cursor()
-
     try:
-        cursor.execute('SELECT id, password FROM admin WHERE email = ?', (email.strip(),))
-        result = cursor.fetchone()
+        result = conn.execute('SELECT id, password FROM admin WHERE lower(email) = ?', (email,)).fetchone()
         if not result:
             return False
-
         valid, legacy = _verify_password(password, result[1])
         if valid and legacy:
-            cursor.execute(
-                'UPDATE admin SET password = ? WHERE id = ?',
-                (_hash_password(password), result[0])
-            )
+            conn.execute('UPDATE admin SET password = ? WHERE id = ?', (_hash_password(password), result[0]))
             conn.commit()
         return valid
     except Exception as e:
@@ -336,42 +137,41 @@ def verify_admin(email, password):
 
 
 def create_first_admin(email, password):
-    """Atomically create the initial account only when no admin exists."""
+    """Atomically create the initial administrator only when no account exists."""
     email = email.strip().lower()
-    password_hash = _hash_password(password)
     if supabase_store.backend_name() == "supabase":
-        result = supabase_store.rpc("ats_create_first_admin", {"p_email": email, "p_password": password_hash})
-        value = getattr(result, "data", False)
-        if isinstance(value, list):
-            value = value[0] if value else False
-        if isinstance(value, dict):
-            value = next(iter(value.values()), False)
-        return value is True or str(value).lower() == "true"
-    if admin_count() != 0:
-        return False
-    return add_admin(email, password)
-
-
-def add_admin(email, password):
-    """Add an admin; in Supabase mode the first-admin bootstrap is atomic."""
-    email = email.strip().lower()
-    password_hash = _hash_password(password)
-    if supabase_store.backend_name() == "supabase":
-        result = supabase_store.rpc("ats_add_admin", {"p_email": email, "p_password": password_hash})
-        value = getattr(result, "data", False)
-        if isinstance(value, list):
-            value = value[0] if value else False
-        if isinstance(value, dict):
-            value = next(iter(value.values()), False)
-        return value is True or str(value).lower() == "true"
+        return _rpc_bool(supabase_store.rpc(
+            "ats_create_first_admin", {"p_email": email, "p_password": _hash_password(password)}))
     conn = get_database_connection()
-    cursor = conn.cursor()
-
     try:
-        cursor.execute(
-            'INSERT INTO admin (email, password) VALUES (?, ?)',
-            (email, password_hash)
-        )
+        conn.execute("BEGIN IMMEDIATE")
+        if conn.execute("SELECT COUNT(*) FROM admin").fetchone()[0] != 0:
+            conn.rollback()
+            return False
+        conn.execute("INSERT INTO admin (email, password, role) VALUES (?, ?, 'admin')",
+                     (email, _hash_password(password)))
+        conn.commit()
+        return True
+    except sqlite3.Error as e:
+        print(f"Error creating first admin: {str(e)}")
+        conn.rollback()
+        return False
+    finally:
+        conn.close()
+
+
+def add_admin(email, password, role="recruteur"):
+    """Add an account with the given role; returns False for unknown roles or duplicates."""
+    if role not in ROLES:
+        return False
+    email = email.strip().lower()
+    password_hash = _hash_password(password)
+    if supabase_store.backend_name() == "supabase":
+        return _rpc_bool(supabase_store.rpc(
+            "ats_add_admin_with_role", {"p_email": email, "p_password": password_hash, "p_role": role}))
+    conn = get_database_connection()
+    try:
+        conn.execute('INSERT INTO admin (email, password, role) VALUES (?, ?, ?)', (email, password_hash, role))
         conn.commit()
         return True
     except Exception as e:
@@ -380,6 +180,7 @@ def add_admin(email, password):
         return False
     finally:
         conn.close()
+
 
 def admin_count():
     """Number of accounts allowed to sign in."""
@@ -397,275 +198,100 @@ def admin_count():
 
 
 def list_admins():
-    """Account e-mails and creation dates (never password hashes)."""
+    """Accounts as {email, created_at, role} dicts (never password hashes)."""
     if supabase_store.backend_name() == "supabase":
-        return supabase_store.rows(supabase_store.table("admin").select("email,created_at").order("created_at").execute())
+        rows = supabase_store.rows(
+            supabase_store.table("admin").select("email,created_at,role").order("created_at").execute())
+        return [{"email": r["email"], "created_at": r["created_at"], "role": r.get("role") or "recruteur"} for r in rows]
     conn = get_database_connection()
     try:
-        return conn.execute('SELECT email, created_at FROM admin ORDER BY created_at').fetchall()
+        rows = conn.execute('SELECT email, created_at, role FROM admin ORDER BY created_at, id').fetchall()
+        return [{"email": r[0], "created_at": r[1], "role": r[2]} for r in rows]
     finally:
         conn.close()
+
+
+def admin_role(email):
+    """Role of an account, or None when it does not exist."""
+    email = (email or "").strip().lower()
+    if not email:
+        return None
+    if supabase_store.backend_name() == "supabase":
+        rows = supabase_store.rows(supabase_store.table("admin").select("role").eq("email", email).limit(1).execute())
+        return (rows[0].get("role") or "recruteur") if rows else None
+    conn = get_database_connection()
+    try:
+        row = conn.execute('SELECT role FROM admin WHERE lower(email) = ?', (email,)).fetchone()
+        return row[0] if row else None
+    finally:
+        conn.close()
+
+
+def set_admin_role(email, role, actor):
+    """Change an account's role; refuses to remove the last administrator."""
+    if role not in ROLES:
+        return False
+    email = (email or "").strip().lower()
+    if supabase_store.backend_name() == "supabase":
+        return _rpc_bool(supabase_store.rpc(
+            "ats_set_admin_role", {"p_email": email, "p_role": role, "p_actor": (actor or "").strip().lower()}))
+    conn = get_database_connection()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute("SELECT role FROM admin WHERE lower(email) = ?", (email,)).fetchone()
+        if not row:
+            conn.rollback()
+            return False
+        previous = row[0]
+        if previous == "admin" and role != "admin" and \
+                conn.execute("SELECT COUNT(*) FROM admin WHERE role = 'admin'").fetchone()[0] <= 1:
+            conn.rollback()
+            return False
+        conn.execute("UPDATE admin SET role = ? WHERE lower(email) = ?", (role, email))
+        conn.commit()
+    finally:
+        conn.close()
+    _log_event("admin_role_changed", {"email": email, "from": previous, "to": role}, actor)
+    return True
+
+
+def delete_admin(email, actor):
+    """Delete an account; refuses to remove the last administrator."""
+    email = (email or "").strip().lower()
+    if supabase_store.backend_name() == "supabase":
+        return _rpc_bool(supabase_store.rpc(
+            "ats_delete_admin", {"p_email": email, "p_actor": (actor or "").strip().lower()}))
+    conn = get_database_connection()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute("SELECT role FROM admin WHERE lower(email) = ?", (email,)).fetchone()
+        if not row:
+            conn.rollback()
+            return False
+        if row[0] == "admin" and conn.execute("SELECT COUNT(*) FROM admin WHERE role = 'admin'").fetchone()[0] <= 1:
+            conn.rollback()
+            return False
+        conn.execute("DELETE FROM admin WHERE lower(email) = ?", (email,))
+        conn.commit()
+        role = row[0]
+    finally:
+        conn.close()
+    _log_event("admin_deleted", {"email": email, "role": role}, actor)
+    return True
 
 
 def update_admin_password(email, current_password, new_password):
     """Change a password after re-checking the current one."""
     if not verify_admin(email, current_password):
         return False
+    email = email.strip().lower()
     if supabase_store.backend_name() == "supabase":
-        supabase_store.rpc("ats_update_admin_password", {
-            "p_email": email.strip().lower(), "p_password": _hash_password(new_password)
-        })
+        supabase_store.rpc("ats_update_admin_password", {"p_email": email, "p_password": _hash_password(new_password)})
         return True
     conn = get_database_connection()
     try:
-        conn.execute('UPDATE admin SET password = ? WHERE email = ?', (_hash_password(new_password), email.strip()))
+        conn.execute('UPDATE admin SET password = ? WHERE lower(email) = ?', (_hash_password(new_password), email))
         conn.commit()
         return True
-    finally:
-        conn.close()
-
-
-def save_ai_analysis_data(resume_id, analysis_data):
-    """Save AI analysis data to the database"""
-    conn = get_database_connection()
-    cursor = conn.cursor()
-    
-    try:
-        # Check if the ai_analysis table exists
-        cursor.execute("""
-            CREATE TABLE IF NOT EXISTS ai_analysis (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                resume_id INTEGER,
-                model_used TEXT,
-                resume_score INTEGER,
-                job_role TEXT,
-                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                FOREIGN KEY (resume_id) REFERENCES resume_data (id)
-            )
-        """)
-        
-        # Insert the analysis data
-        cursor.execute("""
-            INSERT INTO ai_analysis (
-                resume_id, model_used, resume_score, job_role
-            ) VALUES (?, ?, ?, ?)
-        """, (
-            resume_id,
-            analysis_data.get('model_used', ''),
-            analysis_data.get('resume_score', 0),
-            analysis_data.get('job_role', '')
-        ))
-        
-        conn.commit()
-        return cursor.lastrowid
-    except Exception as e:
-        print(f"Error saving AI analysis data: {e}")
-        conn.rollback()
-        raise
-    finally:
-        conn.close()
-
-def get_ai_analysis_stats():
-    """Get statistics about AI analyzer usage"""
-    conn = get_database_connection()
-    cursor = conn.cursor()
-    
-    try:
-        # Check if the ai_analysis table exists
-        cursor.execute("""
-            SELECT name FROM sqlite_master WHERE type='table' AND name='ai_analysis'
-        """)
-        
-        if not cursor.fetchone():
-            return {
-                "total_analyses": 0,
-                "model_usage": [],
-                "average_score": 0,
-                "top_job_roles": []
-            }
-        
-        # Get total number of analyses
-        cursor.execute("SELECT COUNT(*) FROM ai_analysis")
-        total_analyses = cursor.fetchone()[0]
-        
-        # Get model usage statistics
-        cursor.execute("""
-            SELECT model_used, COUNT(*) as count
-            FROM ai_analysis
-            GROUP BY model_used
-            ORDER BY count DESC
-        """)
-        model_usage = [{"model": row[0], "count": row[1]} for row in cursor.fetchall()]
-        
-        # Get average resume score
-        cursor.execute("SELECT AVG(resume_score) FROM ai_analysis")
-        average_score = cursor.fetchone()[0] or 0
-        
-        # Get top job roles
-        cursor.execute("""
-            SELECT job_role, COUNT(*) as count
-            FROM ai_analysis
-            GROUP BY job_role
-            ORDER BY count DESC
-            LIMIT 5
-        """)
-        top_job_roles = [{"role": row[0], "count": row[1]} for row in cursor.fetchall()]
-        
-        return {
-            "total_analyses": total_analyses,
-            "model_usage": model_usage,
-            "average_score": round(average_score, 1),
-            "top_job_roles": top_job_roles
-        }
-    except Exception as e:
-        print(f"Error getting AI analysis stats: {e}")
-        return {
-            "total_analyses": 0,
-            "model_usage": [],
-            "average_score": 0,
-            "top_job_roles": []
-        }
-    finally:
-        conn.close()
-
-def get_detailed_ai_analysis_stats():
-    """Get detailed statistics about AI analyzer usage including daily trends"""
-    conn = get_database_connection()
-    cursor = conn.cursor()
-    
-    try:
-        # Check if the ai_analysis table exists
-        cursor.execute("""
-            SELECT name FROM sqlite_master WHERE type='table' AND name='ai_analysis'
-        """)
-        
-        if not cursor.fetchone():
-            return {
-                "total_analyses": 0,
-                "model_usage": [],
-                "average_score": 0,
-                "top_job_roles": [],
-                "daily_trend": [],
-                "score_distribution": [],
-                "recent_analyses": []
-            }
-        
-        # Get total number of analyses
-        cursor.execute("SELECT COUNT(*) FROM ai_analysis")
-        total_analyses = cursor.fetchone()[0]
-        
-        # Get model usage statistics
-        cursor.execute("""
-            SELECT model_used, COUNT(*) as count
-            FROM ai_analysis
-            GROUP BY model_used
-            ORDER BY count DESC
-        """)
-        model_usage = [{"model": row[0], "count": row[1]} for row in cursor.fetchall()]
-        
-        # Get average resume score
-        cursor.execute("SELECT AVG(resume_score) FROM ai_analysis")
-        average_score = cursor.fetchone()[0] or 0
-        
-        # Get top job roles
-        cursor.execute("""
-            SELECT job_role, COUNT(*) as count
-            FROM ai_analysis
-            GROUP BY job_role
-            ORDER BY count DESC
-            LIMIT 5
-        """)
-        top_job_roles = [{"role": row[0], "count": row[1]} for row in cursor.fetchall()]
-        
-        # Get daily trend for the last 7 days
-        cursor.execute("""
-            SELECT DATE(created_at) as date, COUNT(*) as count
-            FROM ai_analysis
-            WHERE created_at >= date('now', '-7 days')
-            GROUP BY DATE(created_at)
-            ORDER BY date
-        """)
-        daily_trend = [{"date": row[0], "count": row[1]} for row in cursor.fetchall()]
-        
-        # Get score distribution
-        score_ranges = [
-            {"min": 0, "max": 20, "range": "0-20"},
-            {"min": 21, "max": 40, "range": "21-40"},
-            {"min": 41, "max": 60, "range": "41-60"},
-            {"min": 61, "max": 80, "range": "61-80"},
-            {"min": 81, "max": 100, "range": "81-100"}
-        ]
-        
-        score_distribution = []
-        for range_info in score_ranges:
-            cursor.execute("""
-                SELECT COUNT(*) FROM ai_analysis 
-                WHERE resume_score >= ? AND resume_score <= ?
-            """, (range_info["min"], range_info["max"]))
-            count = cursor.fetchone()[0]
-            score_distribution.append({"range": range_info["range"], "count": count})
-        
-        # Get recent analyses
-        cursor.execute("""
-            SELECT model_used, resume_score, job_role, datetime(created_at) as date
-            FROM ai_analysis
-            ORDER BY created_at DESC
-            LIMIT 5
-        """)
-        recent_analyses = [
-            {
-                "model": row[0],
-                "score": row[1],
-                "job_role": row[2],
-                "date": row[3]
-            } for row in cursor.fetchall()
-        ]
-        
-        return {
-            "total_analyses": total_analyses,
-            "model_usage": model_usage,
-            "average_score": round(average_score, 1),
-            "top_job_roles": top_job_roles,
-            "daily_trend": daily_trend,
-            "score_distribution": score_distribution,
-            "recent_analyses": recent_analyses
-        }
-    except Exception as e:
-        print(f"Error getting detailed AI analysis stats: {e}")
-        return {
-            "total_analyses": 0,
-            "model_usage": [],
-            "average_score": 0,
-            "top_job_roles": [],
-            "daily_trend": [],
-            "score_distribution": [],
-            "recent_analyses": []
-        }
-    finally:
-        conn.close()
-
-def reset_ai_analysis_stats():
-    """Reset AI analysis statistics by truncating the ai_analysis table"""
-    conn = get_database_connection()
-    cursor = conn.cursor()
-    
-    try:
-        # Check if the ai_analysis table exists
-        cursor.execute("""
-            SELECT name FROM sqlite_master WHERE type='table' AND name='ai_analysis'
-        """)
-        
-        if not cursor.fetchone():
-            return {"success": False, "message": "AI analysis table does not exist"}
-        
-        # Delete all records from the ai_analysis table
-        cursor.execute("DELETE FROM ai_analysis")
-        conn.commit()
-        
-        return {"success": True, "message": "AI analysis statistics have been reset successfully"}
-    except Exception as e:
-        conn.rollback()
-        print(f"Error resetting AI analysis stats: {e}")
-        return {"success": False, "message": f"Error resetting AI analysis statistics: {str(e)}"}
     finally:
         conn.close()

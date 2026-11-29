@@ -539,3 +539,46 @@ def pseudonymize(text, analysis):
         if value:
             text = re.sub(re.escape(value), token, text, flags=re.IGNORECASE)
     return text
+
+
+# Skill domains shown in the CVthèque panel, the dashboard coverage card and the chat matrix.
+# Levels are counted from distinct terms found in the CV text: an extraction aid, never a grade.
+SKILL_DOMAINS = {
+    "BPF / GMP": ("bpf", "gmp", "bonnes pratiques de fabrication", "good manufacturing", "capa", "pharmacopee",
+                  "ich q", "validation de procede", "qualification des equipements", "salle blanche", "deviation"),
+    "Maintenance": ("maintenance", "preventive", "curative", "gmao", "electromecani", "mecanique", "depannage",
+                    "fiabilite", "tpm", "lubrification"),
+    "Automatismes": ("automate", "automatisme", "plc", "siemens", "s7-", "scada", "grafcet", "schneider",
+                     "instrumentation", "variateur", "tia portal"),
+    "Matières végétales": ("vegetal", "plantes", "phytochimi", "agronom", "botani", "plantes medicinales",
+                           "plantes aromatiques", "matieres premieres vegetales", "extraction d'actifs", "sourcing"),
+    "Audit & conformité": ("audit", "conformite", "compliance", "iso 9001", "iso 13485", "inspection",
+                           "reglementaire", "haccp", "ammps", "pharmacovigilance"),
+    "Encadrement": ("encadrement", "management d'equipe", "manager", "chef d'equipe", "supervision", "team lead",
+                    "gestion d'equipe", "responsable", "pilotage", "coordination"),
+}
+
+
+def domain_levels(raw_text):
+    """Return {domain: level 0-3} from distinct domain terms present in the CV text."""
+    folded = _fold(raw_text or "")
+    levels = {}
+    for domain, terms in SKILL_DOMAINS.items():
+        hits = sum(1 for term in terms if term in folded)
+        levels[domain] = 0 if hits == 0 else 1 if hits == 1 else 2 if hits <= 3 else 3
+    return levels
+
+
+def domain_evidence(raw_text, limit=3):
+    """Up to `limit` (domain, exact CV line) pairs supporting the strongest domains."""
+    levels = domain_levels(raw_text)
+    rows = []
+    for domain in sorted(levels, key=lambda d: -levels[d]):
+        if not levels[domain] or len(rows) >= limit:
+            continue
+        for term in SKILL_DOMAINS[domain]:
+            line, quote, _page = locate(raw_text, term)
+            if line is not None and len(quote) > 12:
+                rows.append((domain, quote))
+                break
+    return rows

@@ -2,6 +2,7 @@
 import hashlib
 import json
 import os
+import re
 import sqlite3
 import tempfile
 import uuid
@@ -65,6 +66,11 @@ def init_ats_db():
                 id INTEGER PRIMARY KEY AUTOINCREMENT, action TEXT, candidate_id INTEGER,
                 details TEXT, created_at TEXT
             );
+            CREATE TABLE IF NOT EXISTS ats_conversations (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, owner TEXT NOT NULL, title TEXT NOT NULL DEFAULT '',
+                messages TEXT NOT NULL DEFAULT '[]', created_at TEXT, updated_at TEXT
+            );
+            CREATE INDEX IF NOT EXISTS ix_ats_conversations_owner ON ats_conversations(owner, updated_at DESC);
         """)
         existing = {row["name"] for row in connection.execute("PRAGMA table_info(ats_candidates)")}
         for column, ddl in _CANDIDATE_MIGRATIONS.items():
@@ -264,8 +270,8 @@ def save_candidate(filename, file_bytes, raw_text, analysis, *, full_name=None, 
 def list_candidates(query=""):
     if backend_name() == "supabase":
         builder = supabase_store.table("ats_candidates").select(_LIST_COLUMNS)
-        if query:
-            q = query.replace("%", "").replace(",", "")
+        q = _postgrest_term(query)
+        if q:
             builder = builder.or_(f"full_name.ilike.%{q}%,email.ilike.%{q}%,raw_text.ilike.%{q}%,source_filename.ilike.%{q}%")
         return [_candidate(r) for r in supabase_store.rows(builder.order("created_at", desc=True).execute())]
     connection = conn()
@@ -547,9 +553,6 @@ def purge_all_candidates(actor=""):
     try:
         with connection:
             connection.execute("DELETE FROM ats_candidates")
-            connection.execute("DELETE FROM resume_data")
-            connection.execute("DELETE FROM resume_skills")
-            connection.execute("DELETE FROM resume_analysis")
             _audit(connection, "cvtheque_purged", None, {"actor": actor}, actor)
     finally:
         connection.close()
@@ -624,3 +627,156 @@ def backup_bytes():
         return Path(path).read_bytes()
     finally:
         os.unlink(path)
+
+
+_POSTGREST_SPECIAL = re.compile(r'[,.():*"\\%\s]+')
+
+
+def _postgrest_term(value):
+    """Neutralise characters that could alter a PostgREST or_() filter."""
+    return _POSTGREST_SPECIAL.sub(" ", str(value or "")).strip()
+
+
+def _parse_time(value):
+    try:
+        parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+
+
+def login_lock_seconds(email, max_failures=5, window_minutes=15):
+    """Seconds until the account may retry after repeated failed logins (0 if not locked)."""
+    email = str(email or "").strip().lower()
+    if not email or max_failures < 1:
+        return 0
+    now = datetime.now(timezone.utc)
+    window = timedelta(minutes=window_minutes)
+    since = (now - window).isoformat(timespec="seconds")
+    if backend_name() == "supabase":
+        events = supabase_store.rows(
+            supabase_store.table("ats_audit_log").select("created_at")
+            .eq("action", "login_failed").eq("actor", email).gte("created_at", since)
+            .order("created_at").execute())
+        stamps = [row["created_at"] for row in events]
+    else:
+        connection = conn()
+        try:
+            stamps = [row["created_at"] for row in connection.execute(
+                "SELECT created_at FROM ats_audit_log WHERE action='login_failed' AND lower(actor)=? "
+                "AND created_at>=? ORDER BY created_at, id", (email, since))]
+        finally:
+            connection.close()
+    times = sorted(t for t in map(_parse_time, stamps) if t is not None and t >= now - window)
+    if len(times) < max_failures:
+        return 0
+    # The lock lifts once enough old failures leave the window to drop below the limit.
+    unlock = times[len(times) - max_failures] + window
+    return max(0, int((unlock - now).total_seconds()) + 1) if unlock > now else 0
+
+
+MAX_CONVERSATION_BYTES = 500 * 1024
+
+
+def _conversation_messages(messages):
+    """Serialize messages, dropping the oldest until the JSON fits the size cap."""
+    kept = json.loads(json.dumps(list(messages or []), ensure_ascii=False, default=str))
+    serialized = json.dumps(kept, ensure_ascii=False)
+    while kept and len(serialized.encode("utf-8")) > MAX_CONVERSATION_BYTES:
+        kept.pop(0)
+        serialized = json.dumps(kept, ensure_ascii=False)
+    return kept, serialized
+
+
+def _conversation_row(row):
+    messages = row["messages"]
+    if isinstance(messages, str):
+        try:
+            messages = json.loads(messages)
+        except json.JSONDecodeError:
+            messages = []
+    return {"id": int(row["id"]), "title": row["title"] or "",
+            "messages": messages if isinstance(messages, list) else [], "updated_at": row["updated_at"]}
+
+
+def list_conversations(owner, limit=50):
+    owner = str(owner or "")
+    if backend_name() == "supabase":
+        rows = supabase_store.rows(
+            supabase_store.table("ats_conversations").select("id,title,updated_at").eq("owner", owner)
+            .order("updated_at", desc=True).limit(limit).execute())
+    else:
+        connection = conn()
+        try:
+            rows = connection.execute(
+                "SELECT id,title,updated_at FROM ats_conversations WHERE owner=? ORDER BY updated_at DESC,id DESC LIMIT ?",
+                (owner, limit)).fetchall()
+        finally:
+            connection.close()
+    return [{"id": int(r["id"]), "title": r["title"] or "", "updated_at": r["updated_at"]} for r in rows]
+
+
+def get_conversation(conversation_id, owner):
+    owner = str(owner or "")
+    if backend_name() == "supabase":
+        rows = supabase_store.rows(
+            supabase_store.table("ats_conversations").select("id,title,messages,updated_at")
+            .eq("id", conversation_id).eq("owner", owner).limit(1).execute())
+        return _conversation_row(rows[0]) if rows else None
+    connection = conn()
+    try:
+        row = connection.execute("SELECT id,title,messages,updated_at FROM ats_conversations WHERE id=? AND owner=?",
+                                 (conversation_id, owner)).fetchone()
+        return _conversation_row(row) if row else None
+    finally:
+        connection.close()
+
+
+def save_conversation(owner, title, messages, conversation_id=None):
+    """Insert a conversation, or update it when `conversation_id` belongs to `owner`."""
+    owner = str(owner or "")
+    title = str(title or "").strip()[:120]
+    kept, serialized = _conversation_messages(messages)
+    now = _now()
+    if backend_name() == "supabase":
+        table = supabase_store.table
+        if conversation_id is not None:
+            updated = supabase_store.rows(
+                table("ats_conversations").update({"title": title, "messages": kept, "updated_at": now})
+                .eq("id", conversation_id).eq("owner", owner).execute())
+            if updated:
+                return int(updated[0]["id"])
+        created = supabase_store.rows(
+            table("ats_conversations").insert({"owner": owner, "title": title, "messages": kept,
+                                                "created_at": now, "updated_at": now}).execute())
+        return int(created[0]["id"])
+    connection = conn()
+    try:
+        with connection:
+            if conversation_id is not None:
+                cursor = connection.execute(
+                    "UPDATE ats_conversations SET title=?,messages=?,updated_at=? WHERE id=? AND owner=?",
+                    (title, serialized, now, conversation_id, owner))
+                if cursor.rowcount:
+                    return int(conversation_id)
+            cursor = connection.execute(
+                "INSERT INTO ats_conversations(owner,title,messages,created_at,updated_at) VALUES (?,?,?,?,?)",
+                (owner, title, serialized, now, now))
+            return cursor.lastrowid
+    finally:
+        connection.close()
+
+
+def delete_conversation(conversation_id, owner):
+    owner = str(owner or "")
+    if backend_name() == "supabase":
+        deleted = supabase_store.rows(
+            supabase_store.table("ats_conversations").delete().eq("id", conversation_id).eq("owner", owner).execute())
+        return bool(deleted)
+    connection = conn()
+    try:
+        with connection:
+            return connection.execute("DELETE FROM ats_conversations WHERE id=? AND owner=?",
+                                      (conversation_id, owner)).rowcount > 0
+    finally:
+        connection.close()

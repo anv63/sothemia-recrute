@@ -1,12 +1,12 @@
-"""Sothema HR Intelligence pages (Streamlit), rebuilt from the React reference design.
+"""SothemIA pages (Streamlit), rebuilt from the November 2026 Figma handoff.
 
 Every candidate shown here is read back from the configured ATS store; nothing is
-fabricated on the client. Scores come from the existing ResumeAnalyzer and stay advisory.
+fabricated on the client. Scores come from the local ResumeAnalyzer and stay advisory.
 """
 import io
 import json
 import re
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import pandas as pd
@@ -14,28 +14,29 @@ import streamlit as st
 
 import ats_store as store
 import sothema_quality as quality
-from utils import document_extractor
-from config.database import add_admin, admin_count, create_first_admin, list_admins, log_admin_action, update_admin_password, verify_admin
-from sothema_ui import (
-    AUDIT_LABELS, confidence_badge, empty_state, esc, field_dot, human_size, page_header, review_badge,
-    score_badge, sidebar_status, user_chip,
+from config.database import (
+    ROLES, add_admin, admin_count, admin_role, create_first_admin, delete_admin, list_admins, log_admin_action,
+    set_admin_role, update_admin_password, verify_admin,
 )
+from sothema_ui import (
+    AUDIT_LABELS, avatar, brand_img, card_head, confidence_badge, empty_state, esc, field_dot, human_size, icon,
+    initials, label, level, meter, page_header, ref, review_badge, review_tag, score_badge, sparkline, tag,
+)
+from utils import document_extractor
 
 MAX_UPLOAD_BYTES = 10 * 1024 * 1024
+SESSION_IDLE_MINUTES = 30
 SUPPORTED_IMAGE_EXTENSIONS = set(getattr(document_extractor, "SUPPORTED_IMAGE_FORMATS", {}))
-SUPPORTED_UPLOAD_EXTENSIONS = [
-    "pdf", "docx", *SUPPORTED_IMAGE_EXTENSIONS
-]
+SUPPORTED_UPLOAD_EXTENSIONS = ["pdf", "docx", *SUPPORTED_IMAGE_EXTENSIONS]
 LOCAL_TZ = datetime.now().astimezone().tzinfo
 SECTION_WEIGHTS = [
     ("contact", "Coordonnées", 10), ("summary", "Résumé professionnel", 10),
     ("skills", "Compétences requises", 30), ("experience", "Expérience", 20),
     ("education", "Formation", 10), ("format", "Mise en forme", 20),
 ]
-_MONTHS = ["janvier", "février", "mars", "avril", "mai", "juin", "juillet", "août", "septembre", "octobre",
-           "novembre", "décembre"]
-_DAYS = ["lundi", "mardi", "mercredi", "jeudi", "vendredi", "samedi", "dimanche"]
+SOURCES = ["Candidature spontanée", "Cooptation", "Annonce Sothema", "Rekrute", "LinkedIn", "Salon / école", "Autre"]
 _MD_SPECIAL = re.compile(r"([\\`*_{}\[\]<>#|$~:])")
+_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
 
 
 _HUMAN_SECTORS = {
@@ -105,6 +106,9 @@ _EXPERIENCE_LEVELS = {
     "Intermédiaire": ("mid-level", "intermediate", "confirmé", "confirme", "3-5 ans"),
     "Senior / expert": ("senior", "expert", "lead", "principal", "manager", "director", "responsable", "6+ ans"),
 }
+_EXPERIENCE_ORDER = {"Senior / expert": 0, "Intermédiaire": 1, "Débutant / junior": 2, "À vérifier": 3}
+_EXPERIENCE_SHORT = {"Senior / expert": "Senior", "Intermédiaire": "Confirmé", "Débutant / junior": "Junior",
+                     "À vérifier": "—"}
 _EDUCATION_LEVELS = {
     "Bac / formation professionnelle": ("bac", "baccalauréat", "baccalaureat", "technicien", "formation professionnelle", "vocational"),
     "Bac+2 / technicien supérieur": ("bac+2", "bts", "dut", "deug", "associate", "technicien supérieur", "technicien superieur"),
@@ -134,22 +138,67 @@ def _profile_facets(analysis, raw_text="", target_role=""):
     skills = " ".join(str(value) for value in (meta.get("skills") or analysis.get("skills") or []))
     corpus = " ".join((target_role, raw_text, education, experience, skills))
     sector = _first_matching_label(corpus, _HUMAN_SECTOR_TERMS, _HUMAN_SECTORS)
-    level = _first_matching_label(corpus, _EXPERIENCE_LEVELS)
+    level_label = _first_matching_label(corpus, _EXPERIENCE_LEVELS)
     education_level = _first_matching_label(education or corpus, _EDUCATION_LEVELS)
     diploma = next((entry.strip() for entry in (analysis.get("education") or []) if str(entry).strip()), "À vérifier")
     function_text = " ".join((target_role, experience, raw_text, skills))
     function = _first_matching_label(function_text, _HUMAN_FUNCTION_TERMS)
-    return {"sector": sector, "function": function, "experience_level": level,
+    return {"sector": sector, "function": function, "experience_level": level_label,
             "education_level": education_level, "diploma": diploma[:120]}
 
+
+# --------------------------------------------------------------------------- session helpers
 
 def actor():
     return st.session_state.get("current_admin_email") or ""
 
 
+def current_role():
+    return st.session_state.get("current_role") or "recruteur"
+
+
+def is_manager():
+    """Administrators manage accounts, bulk exports, purges and deletions."""
+    return current_role() == "admin"
+
+
 def goto(name, **query):
-    """Switch to a Sothema page; the registry lives in session state (built by app.main)."""
+    """Switch to a page; the registry lives in session state (built by app.main)."""
     st.switch_page(st.session_state["_so_pages"][name], query_params={k: str(v) for k, v in query.items()} or None)
+
+
+def request_goto(name, **query):
+    """Defer navigation from widget callbacks, where switch_page is not allowed."""
+    st.session_state["_so_goto"] = (name, query)
+
+
+def consume_goto():
+    pending = st.session_state.pop("_so_goto", None)
+    if pending:
+        goto(pending[0], **pending[1])
+
+
+def ask_sothemia(prompt, *, defer=False):
+    """Open a new SothemIA conversation with `prompt` from any page."""
+    st.session_state["_so_new_chat_prompt"] = prompt
+    (request_goto if defer else goto)("assistant")
+
+
+def enforce_session():
+    """Sign out after SESSION_IDLE_MINUTES without interaction."""
+    now = datetime.now()
+    last = st.session_state.get("so_last_seen")
+    if last and now - last > timedelta(minutes=SESSION_IDLE_MINUTES):
+        email = actor()
+        try:
+            store.log_event("session_expired", actor=email)
+        except Exception:
+            pass
+        for key in list(st.session_state.keys()):
+            del st.session_state[key]
+        st.session_state["so_flash_login"] = "Session expirée après 30 minutes d'inactivité. Reconnectez-vous."
+        st.rerun()
+    st.session_state["so_last_seen"] = now
 
 
 def md(text):
@@ -171,6 +220,14 @@ def fmt_dt(iso):
     return value.strftime("%d/%m/%Y %H:%M") if value else "—"
 
 
+def fmt_short(iso, with_time=False):
+    value = to_local(iso)
+    if not value:
+        return "—"
+    day = "Aujourd'hui" if value.date() == datetime.now().date() else value.strftime("%d.%m")
+    return f"{day} · {value:%H:%M}" if with_time else value.strftime("%d.%m")
+
+
 def fmt_relative(iso):
     value = to_local(iso)
     if not value:
@@ -188,9 +245,8 @@ def fmt_relative(iso):
     return value.strftime("%d/%m/%Y")
 
 
-def today_fr():
-    now = datetime.now()
-    return f"{_DAYS[now.weekday()].capitalize()} {now.day} {_MONTHS[now.month - 1]} {now.year}"
+def fr_number(value, digits=1):
+    return f"{value:.{digits}f}".replace(".", ",")
 
 
 def plural(n, one, many=None):
@@ -198,6 +254,8 @@ def plural(n, one, many=None):
 
 
 def parse_json(value):
+    if isinstance(value, dict):
+        return value
     try:
         return json.loads(value) if value else {}
     except (TypeError, json.JSONDecodeError):
@@ -218,13 +276,13 @@ def quality_meta(analysis, raw_text="", full_name=""):
 
 
 def details_text(details):
-    data = parse_json(details) if details and details.strip().startswith("{") else None
+    data = parse_json(details) if details and str(details).strip().startswith("{") else None
     if not isinstance(data, dict):
         return details or ""
     labels = {"filename": "fichier", "sha256": "empreinte", "score": "score", "confidence": "confiance",
               "reason": "motif", "from": "de", "to": "vers", "length": "longueur", "criteria": "critères",
               "previous_score": "score précédent", "existing_id": "dossier existant", "count": "lignes",
-              "email": "e-mail", "first_run": "initialisation"}
+              "email": "e-mail", "first_run": "initialisation", "role": "rôle", "source": "source"}
     parts = []
     for key, value in data.items():
         if key == "sha256" and value:
@@ -246,6 +304,7 @@ def _fetch(terms, version):
     for row in rows:
         analysis = parse_json(row["local_analysis_json"])
         profile = analysis.get("ai_profile") or {}
+        raw_text = row["raw_text"] or ""
         canonical_name = profile.get("name") or row["full_name"] or analysis.get("name") or ""
         canonical_email = row["email"] or profile.get("email") or analysis.get("email") or ""
         canonical_phone = row["phone"] or profile.get("phone") or analysis.get("phone") or ""
@@ -254,7 +313,7 @@ def _fetch(terms, version):
         email = canonical_email.lower()
         if email:
             emails[email] = emails.get(email, 0) + 1
-        facets = _profile_facets(analysis, row["raw_text"] or "", row["target_role"] or "")
+        facets = _profile_facets(analysis, raw_text, row["target_role"] or "")
         out.append({
             "id": row["id"], "name": canonical_name, "email": canonical_email,
             "phone": canonical_phone, "file": row["source_filename"] or "", "file_type": row["file_type"] or "",
@@ -264,7 +323,12 @@ def _fetch(terms, version):
             "target_role": row["target_role"] or "", "created_at": row["created_at"] or "",
             "skills": meta.get("skills") or [],
             "ai_profile": profile,
+            "headline": profile.get("headline") or "",
             "location": profile.get("location", ""),
+            "source": analysis.get("source") or "",
+            "domains": quality.domain_levels(raw_text),
+            "evidence": quality.domain_evidence(raw_text),
+            "confidence_reasons": meta.get("confidence_reasons") or [],
             **facets,
         })
     for item in out:
@@ -277,20 +341,49 @@ def fetch_candidates(terms=()):
     return _fetch(tuple(terms), store.audit_count())
 
 
+def role_line(r):
+    """Best short job title for a candidate row."""
+    if r.get("headline"):
+        return r["headline"]
+    if r.get("function") and r["function"] != "À vérifier":
+        return r["function"]
+    return r.get("target_role") or (r["sector"] if r.get("sector") != "À vérifier" else "Poste à préciser")
+
+
+def _safe_cell(value):
+    """Neutralise spreadsheet formulas coming from CV text (CSV/Excel injection)."""
+    if isinstance(value, str) and value.startswith(_FORMULA_PREFIXES):
+        return "'" + value
+    return value
+
+
 def export_frame(rows):
-    return pd.DataFrame([{
-        "ID": r["id"], "Nom": r["name"], "E-mail": r["email"], "Téléphone": r["phone"], "Fichier": r["file"],
-        "Score format": r["score"], "Confiance extraction (%)": round(r["confidence"] * 100) if r["confidence"] is not None else None,
+    frame = pd.DataFrame([{
+        "Référence": ref(r["id"]), "Nom": r["name"], "E-mail": r["email"], "Téléphone": r["phone"], "Fichier": r["file"],
+        "Score indicatif": r["score"],
+        "Confiance extraction (%)": round(r["confidence"] * 100) if r["confidence"] is not None else None,
         "Secteur": r["sector"], "Fonction": r["function"], "Expérience": r["experience_level"],
-        "Niveau d'études": r["education_level"], "Diplôme / formation": r["diploma"],
+        "Niveau d'études": r["education_level"], "Diplôme / formation": r["diploma"], "Source": r.get("source", ""),
         "Statut RH": store.REVIEW_LABELS.get(r["review"], r["review"]),
         "Analyse validée par": r["reviewed_by"], "Critères": r["target_role"],
         "Compétences": ", ".join(r["skills"]), "Reçu le": fmt_dt(r["created_at"]),
     } for r in rows])
+    return safe_frame(frame)
+
+
+def safe_frame(frame):
+    return frame.map(_safe_cell) if not frame.empty else frame
 
 
 def csv_bytes(frame):
-    return frame.to_csv(index=False, sep=";").encode("utf-8-sig")
+    return safe_frame(frame).to_csv(index=False, sep=";").encode("utf-8-sig")
+
+
+def _excel_bytes(rows):
+    buffer = io.BytesIO()
+    with pd.ExcelWriter(buffer, engine="openpyxl") as writer:
+        export_frame(rows).to_excel(writer, index=False, sheet_name="CVthèque")
+    return buffer.getvalue()
 
 
 def _log_export(action, count):
@@ -304,15 +397,15 @@ def header_with_actions(title, subtitle=None, crumbs=None, eyebrow=None):
     return right.container(horizontal=True, horizontal_alignment="right", vertical_alignment="center")
 
 
-def role_options(job_roles):
-    options = ["Aucun — analyse générale"]
+def role_options(job_roles, auto_label="Aucun — analyse générale"):
+    options = [auto_label]
     for category, roles in job_roles.items():
         options += [f"{category} › {role}" for role in roles]
     return options
 
 
 def role_from_option(job_roles, option):
-    if not option or option.startswith("Aucun"):
+    if not option or " › " not in option:
         return None, ""
     category, role = option.split(" › ", 1)
     return job_roles[category][role], option
@@ -327,87 +420,98 @@ def ai_providers(app):
     ]
 
 
-# --------------------------------------------------------------------------- shell
+def flash():
+    message = st.session_state.pop("so_flash", None)
+    if message:
+        st.toast(message, icon=":material/check:")
+
+
+# --------------------------------------------------------------------------- login
 
 def page_login(app):
-    st.space("large")
-    _, middle, _ = st.columns([1, 1.1, 1])
-    with middle, st.container(border=True, key="card-login"):
-        with st.container(horizontal_alignment="center"):
-            st.image("assets/sothema-logo.png", width=180)
-        st.html('<div class="so-login-brand"><div class="so-eyebrow">Sothema · HR Intelligence</div>'
-                '<h1 class="so-title">Espace recrutement</h1>'
-                '<div class="so-subtitle">Accès réservé aux équipes RH autorisées.</div></div>')
+    st.html("<style>header[data-testid='stHeader'] [data-testid='stTopNav']{display:none}"
+            ".block-container{max-width:440px !important;padding-top:14vh !important}</style>")
+    with st.container(border=True, key="card-login"):
+        st.html(f'<div class="so-login-brand"><span class="so-tile" style="width:56px;height:56px;border-radius:14px;'
+                f'border:1px solid #E3E8EF">{brand_img("app-logo", 36)}</span>'
+                f'<div class="so-title">SothemIA</div>'
+                f'<div class="so-subtitle">Espace recrutement Sothema · accès réservé aux équipes RH autorisées</div></div>')
+        notice = st.session_state.pop("so_flash_login", None)
+        if notice:
+            st.info(notice, icon=":material/schedule:")
         try:
             count = admin_count()
-        except Exception as exc:
-            st.error(f"Impossible de vérifier les comptes RH dans le stockage configuré : {exc}",
-                     title="Base de données indisponible")
-            st.caption("La création du premier compte est désactivée tant que le backend n'est pas joignable.")
+        except Exception:
+            st.error("Le stockage des comptes est injoignable. Réessayez dans un instant ou contactez "
+                     "l'administrateur de l'application.", title="Service indisponible")
             return
-        if store.backend_name() == "supabase":
-            from config.supabase_store import require_config
-            from urllib.parse import urlparse
-            project_ref = urlparse(require_config()[0]).netloc.split(".", 1)[0]
-            st.caption(f"Backend connecté : Supabase · projet `{project_ref}` · {count} compte(s) RH")
         if count == 0:
             _first_run_setup()
         else:
             _login_form()
-        st.caption("Les scores produits par l'application sont indicatifs : toute décision reste humaine.")
 
 
 def _first_run_setup():
     st.info("Aucun compte n'existe encore. Créez le premier compte administrateur RH pour initialiser l'espace.",
             title="Initialisation", icon=":material/admin_panel_settings:")
-    with st.form("so_setup_form"):
+    with st.form("so_setup_form", border=False):
         email = st.text_input("E-mail professionnel", key="so_setup_email")
-        password = st.text_input("Mot de passe (10 caractères minimum)", type="password", key="so_setup_pw")
+        password = st.text_input("Mot de passe (12 caractères minimum)", type="password", key="so_setup_pw")
         confirm = st.text_input("Confirmer le mot de passe", type="password", key="so_setup_pw2")
         submitted = st.form_submit_button("Créer le compte et se connecter", type="primary", width="stretch")
     if submitted:
         email = email.strip().lower()
-        if not re.fullmatch(r"[\w.+-]+@[\w-]+(\.[\w-]+)+", email):
+        problem = password_problem(password, confirm)
+        if not valid_email(email):
             st.error("Adresse e-mail invalide.")
-        elif len(password) < 10:
-            st.error("Le mot de passe doit contenir au moins 10 caractères.")
-        elif password != confirm:
-            st.error("Les deux mots de passe ne correspondent pas.")
+        elif problem:
+            st.error(problem)
         elif create_first_admin(email, password):
             _sign_in(email)
         else:
             st.error("Création du compte impossible.")
 
 
+def valid_email(email):
+    return bool(re.fullmatch(r"[\w.+-]+@[\w-]+(\.[\w-]+)+", email or ""))
+
+
+def password_problem(password, confirm):
+    if len(password) < 12:
+        return "Le mot de passe doit contenir au moins 12 caractères."
+    if password.lower() == password or not re.search(r"\d", password):
+        return "Utilisez au moins une majuscule et un chiffre."
+    if password != confirm:
+        return "Les deux mots de passe ne correspondent pas."
+    return None
+
+
 def _login_form():
-    locked_until = st.session_state.get("so_login_locked_until")
-    now = datetime.now()
-    with st.form("so_login_form"):
+    with st.form("so_login_form", border=False):
         email = st.text_input("E-mail professionnel", key="so_login_email")
         password = st.text_input("Mot de passe", type="password", key="so_login_password")
         submitted = st.form_submit_button("Se connecter", type="primary", width="stretch")
     if not submitted:
         return
-    if locked_until and now < locked_until:
-        st.error(f"Trop de tentatives. Réessayez dans {int((locked_until - now).total_seconds()) + 1} s.")
-        return
     email = email.strip().lower()
+    # Throttling is counted from the audit log, so opening a new browser session does not reset it.
+    locked = store.login_lock_seconds(email) if email else 0
+    if locked:
+        store.log_event("login_locked", details={"email": email}, actor=email)
+        st.error(f"Trop de tentatives pour ce compte. Réessayez dans {max(1, locked // 60)} min.")
+        return
     if email and password and verify_admin(email, password):
-        st.session_state.so_login_failures = 0
         _sign_in(email)
     else:
-        failures = st.session_state.get("so_login_failures", 0) + 1
-        st.session_state.so_login_failures = failures
         store.log_event("login_failed", details={"email": email}, actor=email)
-        if failures >= 5:
-            st.session_state.so_login_locked_until = now + timedelta(seconds=30)
-            st.session_state.so_login_failures = 0
         st.error("Identifiants invalides.")
 
 
 def _sign_in(email):
     st.session_state.is_admin = True
     st.session_state.current_admin_email = email
+    st.session_state.current_role = admin_role(email) or "recruteur"
+    st.session_state.so_last_seen = datetime.now()
     log_admin_action(email, "login")
     store.log_event("login", actor=email)
     st.rerun()
@@ -418,188 +522,262 @@ def sign_out():
     if email:
         log_admin_action(email, "logout")
         store.log_event("logout", actor=email)
-    for key in ("is_admin", "current_admin_email", "import_results"):
-        st.session_state.pop(key, None)
+    for key in list(st.session_state.keys()):
+        del st.session_state[key]
     st.rerun()
 
 
-def flash():
-    message = st.session_state.pop("so_flash", None)
-    if message:
-        st.toast(message, icon=":material/check:")
+# --------------------------------------------------------------------------- top bar
+
+def _top_search():
+    query = (st.session_state.get("so-topsearch") or "").strip()
+    st.session_state["so-topsearch"] = ""
+    if query:
+        ask_sothemia(f"Recherche des profils : {query}", defer=True)
 
 
 def topbar():
-    left, right = st.columns([3, 1.3], vertical_alignment="center")
-    with left, st.form("so_topsearch", border=False, clear_on_submit=True):
-        with st.container(horizontal=True, vertical_alignment="center"):
-            query = st.text_input("Recherche dans la CVthèque", label_visibility="collapsed", key="so_topsearch_q",
-                                  placeholder="Rechercher un profil… ex. assurance qualité BPF Casablanca")
-            submitted = st.form_submit_button("Rechercher", icon=":material/search:")
-    with right, st.container(horizontal=True, horizontal_alignment="right"):
-        user_chip(actor())
-    if submitted and query.strip():
-        st.session_state["cv_q"] = query.strip()
-        goto("cvtheque")
-
-
-def sidebar_footer():
-    with st.sidebar:
-        st.space("small")
-        failures = store.audit_counts_since(7).get("ingestion_failed", 0)
-        sidebar_status(store.candidate_count(), failures)
-        if st.button("Se déconnecter", icon=":material/logout:", key="so_logout", width="stretch"):
-            sign_out()
+    email = actor()
+    with st.container(key="so-topbar"):
+        st.text_input("Rechercher un profil", key="so-topsearch", label_visibility="collapsed",
+                      placeholder="Rechercher un profil... ex. assurance qualité BPF Casablanca",
+                      icon=":material/search:", on_change=_top_search)
+        with st.container(key="so-help"):
+            with st.popover(":material/help:", help="Aide"):
+                st.markdown("**Aide SothemIA**")
+                st.caption("Ctrl/Cmd + K : rechercher un profil depuis n'importe quelle page. La recherche est confiée "
+                           "à SothemIA, qui interroge la CVthèque.")
+                st.caption("Les scores sont indicatifs : chaque analyse est relue et validée par une personne RH.")
+        with st.container(key="so-account"):
+            with st.popover(initials(email.split("@")[0], "RH")):
+                st.html(f'<div class="so-menu-id">{avatar(initials(email.split("@")[0], "RH"))}<div>'
+                        f'<b>{esc(email)}</b><span class="r">{esc(ROLES.get(current_role(), current_role()))}</span></div></div>')
+                if st.button("Paramètres du compte", type="tertiary", key="so-menu-settings", width="stretch"):
+                    st.session_state["settings_section"] = "profil"
+                    goto("settings")
+                if st.button("Déconnexion", icon=":material/logout:", type="tertiary", key="so-menu-logout", width="stretch"):
+                    sign_out()
+        st.iframe(
+            """<script>
+            const d = window.parent.document;
+            if (!d.__soShortcut) {
+              d.__soShortcut = true;
+              d.addEventListener('keydown', (e) => {
+                if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+                  const input = d.querySelector('.st-key-so-topsearch input');
+                  if (input) { e.preventDefault(); input.focus(); }
+                }
+              });
+            }
+            </script>""", height=1, width=1)
 
 
 # --------------------------------------------------------------------------- dashboard
 
+def _weekly(events, weeks=6, cumulative=False, base=0):
+    """Counts per week (oldest first) for a list of datetimes."""
+    now = datetime.now()
+    buckets = [0] * weeks
+    for moment in events:
+        if not moment:
+            continue
+        age = (now - moment).days // 7
+        if 0 <= age < weeks:
+            buckets[weeks - 1 - age] += 1
+    if cumulative:
+        running, out = base, []
+        for count in buckets:
+            running += count
+            out.append(running)
+        return out
+    return buckets
+
+
+def _qualification_delays(audit):
+    """Days between import and first RH status change, per candidate (from the audit log)."""
+    ingested, first_change = {}, {}
+    for entry in audit:
+        cid, when = entry["candidate_id"], to_local(entry["created_at"])
+        if not cid or not when:
+            continue
+        if entry["action"] == "candidate_ingested":
+            ingested[cid] = when
+        elif entry["action"] == "review_status_changed":
+            if cid not in first_change or when < first_change[cid]:
+                first_change[cid] = when
+    return {cid: ((first_change[cid] - ingested[cid]).total_seconds() / 86400, first_change[cid])
+            for cid in first_change if cid in ingested and first_change[cid] >= ingested[cid]}
+
+
 def page_dashboard(app):
-    actions = header_with_actions("Tableau de bord", f"{today_fr()} · Vue d'ensemble de la CVthèque")
+    actions = header_with_actions("Tableau de bord")
     with actions:
-        if st.button("Rechercher un profil", icon=":material/search:", key="dash_search"):
-            goto("cvtheque")
-        if st.button("Importer des CV", icon=":material/upload_file:", type="primary", key="dash_import"):
+        if st.button("Importer des CV", icon=":material/upload_file:", key="dash_import"):
             goto("import")
+        if st.button("Demander à SothemIA", icon=":material/auto_awesome:", type="primary", key="dash_ask"):
+            goto("assistant")
 
     rows = fetch_candidates()
+    audit = store.list_audit(limit=3000)
     if not rows:
         with st.container(border=True, key="card-dash-empty"):
-            empty_state("group", "La CVthèque est vide",
-                        "Importez des CV au format PDF ou DOCX : ils sont extraits, analysés et enregistrés "
-                        "localement, puis prêts pour votre revue. Aucun dossier de démonstration n'est créé.")
+            empty_state("users", "La CVthèque est vide",
+                        "Importez des CV au format PDF, Word ou image : ils sont extraits, analysés puis validés par "
+                        "vous avant d'être indexés. Aucun dossier de démonstration n'est créé.")
             with st.container(horizontal_alignment="center"):
                 if st.button("Importer les premiers CV", icon=":material/upload_file:", type="primary", key="dash_first"):
                     goto("import")
             st.space("small")
-        _recent_activity(limit=6)
+        _activity_card(audit, limit=6)
         return
 
     now = datetime.now()
     created = [to_local(r["created_at"]) for r in rows]
     week = sum(1 for c in created if c and now - c < timedelta(days=7))
-    today = sum(1 for c in created if c and c.date() == now.date())
     to_review = [r for r in rows if r["review"] == "a_examiner"]
     low = [r for r in rows if r["low_conf"]]
-    scored = [r["score"] for r in rows if isinstance(r["score"], (int, float))]
-    validated = sum(1 for r in rows if r["reviewed_by"])
-    counts7 = store.audit_counts_since(7)
+    validated = [r for r in rows if r["reviewed_by"]]
+    delays = _qualification_delays(audit)
+    avg_delay = sum(d for d, _ in delays.values()) / len(delays) if delays else None
+    base = len(rows) - sum(_weekly(created))
+    validations = [to_local(e["created_at"]) for e in audit if e["action"] == "analysis_validated"]
+    kpis = [
+        ("Dossiers indexés", str(len(rows)), f"+{week} cette semaine", _weekly(created, cumulative=True, base=base)),
+        ("À qualifier", str(len(to_review)), f"{plural(len(low), 'extraction')} à vérifier",
+         _weekly([to_local(r["created_at"]) for r in to_review])),
+        ("Délai moyen de qualification", f"{fr_number(avg_delay)} j" if avg_delay is not None else "—",
+         f"{plural(len(delays), 'dossier qualifié', 'dossiers qualifiés')}", _weekly([when for _, when in delays.values()])),
+        ("Analyses validées", str(len(validated)),
+         f"{round(len(validated) / len(rows) * 100)} % des dossiers", _weekly(validations)),
+    ]
+    st.html('<div class="so-kpis">' + "".join(
+        f'<div class="so-kpi"><span class="t">{esc(t)}</span><div class="row"><div><div class="v">{esc(v)}</div>'
+        f'<div class="d">{esc(d)}</div></div>{sparkline(s)}</div></div>' for t, v, d, s in kpis) + "</div>")
 
-    m1, m2, m3, m4 = st.columns(4)
-    m1.metric("CV dans la CVthèque", len(rows), f"+{week} sur 7 jours", delta_color="off", delta_arrow="off", border=True)
-    m2.metric("Ajoutés aujourd'hui", today, f"{counts7.get('ingestion_failed', 0)} import(s) refusé(s) sur 7 j",
-              delta_color="off", delta_arrow="off", border=True)
-    m3.metric("À examiner", len(to_review), f"{len(low)} à vérifier (faible confiance)", delta_color="off",
-              delta_arrow="off", border=True)
-    m4.metric("Score moyen indicatif", f"{sum(scored) / len(scored):.0f}" if scored else "—",
-              f"{validated}/{len(rows)} analyses validées par RH", delta_color="off", delta_arrow="off", border=True,
-              help="Moyenne des scores du moteur local. Indicateur de traitement, jamais un critère de décision.")
-
-    left, right = st.columns([7, 5])
-    with left, st.container(border=True, key="card-dash-review"):
-        st.subheader("Répartition par statut RH")
-        st.caption("Statut fixé par les recruteurs dans chaque dossier")
-        frame = pd.DataFrame({
-            "Statut": list(store.REVIEW_LABELS.values()),
-            "Dossiers": [sum(1 for r in rows if r["review"] == key) for key in store.REVIEW_LABELS],
-        })
-        st.bar_chart(frame, x="Statut", y="Dossiers", horizontal=True, height=220, sort=False,
-                     x_label="", y_label="")
-    with right, st.container(border=True, key="card-dash-quality"):
-        st.subheader("Contrôle qualité des imports")
-        st.caption("Reçu → Extraction → Analyse → Enregistrement → Prêt pour revue")
-        dups = sum(1 for r in rows if r["probable_dup"])
-        st.markdown(
-            f":green-badge[:material/check: Prêts pour revue] **{len(rows)}**  \n"
-            f":red-badge[:material/warning: Faible confiance] **{len(low)}**  \n"
-            f":orange-badge[:material/content_copy: Doublons probables (même e-mail)] **{dups}**  \n"
-            f":red-badge[:material/block: Imports refusés · 7 j] **{counts7.get('ingestion_failed', 0)}**  \n"
-            f":orange-badge[:material/file_copy: Doublons exacts refusés · 7 j] **{counts7.get('duplicate_rejected', 0)}**"
-        )
-        for r in low[:3]:
-            label = f"#{r['id']} · {r['name'] or r['file']} — confiance {round(r['confidence'] * 100)} %"
-            if st.button(label, key=f"dash_low_{r['id']}", type="tertiary", icon=":material/warning:"):
-                goto("dossier", id=r["id"])
-
-    left, right = st.columns([7, 5])
-    with left, st.container(border=True, key="card-dash-recent"):
-        head, link = st.columns([3, 1], vertical_alignment="center")
-        head.subheader("Derniers CV reçus")
-        if link.button("Tout voir", icon=":material/arrow_forward:", type="tertiary", key="dash_all"):
-            goto("cvtheque")
-        recent = rows[:6]
-        event = st.dataframe(
-            pd.DataFrame([{
-                "Candidat": r["name"] or "Nom non détecté", "Secteur": r["sector"],
-                "Fonction": r["function"], "Expérience": r["experience_level"],
-                "Études": r["education_level"], "Score format": r["score"],
-                "Confiance extraction (%)": round(r["confidence"] * 100) if r["confidence"] is not None else None,
-                "Statut RH": store.REVIEW_LABELS.get(r["review"]), "Reçu le": to_local(r["created_at"]),
-            } for r in recent]),
-            hide_index=True, on_select="rerun", selection_mode="single-row", key="dash_recent_table",
-            column_config=_table_columns(), alt="Derniers CV reçus",
-        )
-        if event.selection.rows:
-            picked = recent[event.selection.rows[0]]
-            if st.button(f"Ouvrir le dossier #{picked['id']}", icon=":material/open_in_new:", key="dash_open"):
-                goto("dossier", id=picked["id"])
+    left, right = st.columns([7, 5], gap="medium")
+    with left:
+        _pipeline_card(rows, delays, avg_delay)
     with right:
-        _recent_activity(limit=7)
+        _activity_card(audit, limit=5, rows=rows)
 
-    with st.container(border=True, key="card-dash-trend"):
-        st.subheader("Imports sur 30 jours")
-        start = now.date() - timedelta(days=29)
-        days = pd.date_range(start, now.date(), freq="D")
-        per_day = pd.Series(0, index=days)
-        for c in created:
-            if c and c.date() >= start:
-                per_day[pd.Timestamp(c.date())] += 1
-        st.bar_chart(per_day.rename("CV importés"), height=200, x_label="", y_label="CV importés")
+    left, right = st.columns([8, 4], gap="medium")
+    with left:
+        _recent_table(rows)
+    with right:
+        _coverage_card(rows)
 
 
-def _recent_activity(limit=7):
-    with st.container(border=True, key="card-dash-activity"):
-        head, link = st.columns([3, 1], vertical_alignment="center")
-        head.subheader("Activité récente")
-        if link.button("Journal d'audit", type="tertiary", key="dash_audit"):
-            st.session_state["settings_section"] = "Journal d'audit"
-            goto("settings")
-        entries = store.list_audit(limit=limit)
-        if not entries:
+def _pipeline_card(rows, delays, avg_delay):
+    with st.container(border=True, key="card-pipe"):
+        st.html(card_head("Pipeline de recrutement"))
+        columns = st.columns(len(store.REVIEW_LABELS), gap="small")
+        for col, (key, title) in zip(columns, store.REVIEW_LABELS.items()):
+            members = [r for r in rows if r["review"] == key]
+            bar = "sky" if key == "retenu" and members else "on" if members else ""
+            with col:
+                st.html(f'<div class="so-pipe-col"><div class="h"><span>{esc(title)}</span><b>{len(members)}</b></div>'
+                        f'<div class="bar {bar}"></div></div>')
+                with st.container(key=f"pipe-lane-{key}"):
+                    if not members:
+                        st.html('<div class="so-pipe-empty">Aucun dossier</div>')
+                    for r in members[:2]:
+                        with st.container(key=f"click-mini-{r['id']}"):
+                            st.html(f'<div class="so-mini"><div class="top">{avatar(initials(r["name"], "?"), "sm")}'
+                                    f'<span class="so-mono">{esc(r["score"] if r["score"] is not None else "—")}</span></div>'
+                                    f'<b>{esc(r["name"] or "Nom non détecté")}</b>'
+                                    f'<span class="f">{esc(r["sector"] if r["sector"] != "À vérifier" else role_line(r))}</span></div>')
+                            if st.button("Ouvrir", key=f"mini-open-{r['id']}"):
+                                goto("cvtheque", id=r["id"])
+                    if len(members) > 2:
+                        st.caption(f"+ {len(members) - 2} autre(s)")
+        shortlisted = sum(1 for r in rows if r["review"] == "retenu")
+        validated = sum(1 for r in rows if r["reviewed_by"])
+        st.html('<div class="so-pipe-foot">'
+                f'<div><div class="t">Conversion vers présélection</div><div class="v">{round(shortlisted / len(rows) * 100)} %</div></div>'
+                f'<div><div class="t">Délai moyen de qualification</div><div class="v">'
+                f'{esc(fr_number(avg_delay) + " j" if avg_delay is not None else "—")}</div></div>'
+                f'<div><div class="t">Analyses validées par RH</div><div class="v">{validated}/{len(rows)}</div></div></div>')
+
+
+_ACTIVITY_ICONS = {
+    "candidate_ingested": "file-up", "review_status_changed": "user-check", "analysis_validated": "check",
+    "ai_analysis_saved": "sparkles", "profile_reextracted": "sparkles", "login": "log-in", "logout": "log-in",
+    "ingestion_failed": "alert", "duplicate_rejected": "alert", "import_rejected": "x", "login_failed": "alert",
+    "candidate_deleted": "trash", "export_csv": "database", "export_excel": "database", "notes_saved": "file",
+}
+
+
+def _activity_card(audit, limit=5, rows=None):
+    names = {r["id"]: r["name"] for r in (rows or [])}
+    with st.container(border=True, key="card-activity"):
+        st.html(card_head("Activité récente"))
+        meaningful = [e for e in audit if e["action"] not in ("login", "logout", "login_failed", "login_locked")][:limit]
+        if not meaningful:
             st.caption("Aucune activité enregistrée.")
-        for entry in entries:
-            target = f" · dossier #{entry['candidate_id']}" if entry["candidate_id"] else ""
-            st.markdown(f"**{AUDIT_LABELS.get(entry['action'], md(entry['action']))}**{target}")
-            detail = details_text(entry["details"])
-            st.caption(f"{md(entry['actor'] or 'système')} · {fmt_relative(entry['created_at'])}"
-                       + (f" · {md(detail[:90])}" if detail else ""))
+            return
+        items = []
+        for entry in meaningful:
+            title = AUDIT_LABELS.get(entry["action"], entry["action"])
+            cid = entry["candidate_id"]
+            if cid and names.get(cid):
+                title += f" : {names[cid]}"
+            sub = " · ".join(filter(None, [f"par {(entry['actor'] or 'système').split('@')[0]}", ref(cid) if cid else ""]))
+            when = to_local(entry["created_at"])
+            stamp = ("Aujourd'hui" if when and when.date() == datetime.now().date() else
+                     when.strftime("%d.%m") if when else "—") + ("\n" + when.strftime("%H:%M") if when else "")
+            items.append(f'<div class="so-act"><span class="i">{icon(_ACTIVITY_ICONS.get(entry["action"], "file"))}</span>'
+                         f'<div><b>{esc(title)}</b><span class="s">{esc(sub)}</span></div>'
+                         f'<span class="when">{esc(stamp)}</span></div>')
+        st.html("".join(items))
 
 
-def _table_columns():
-    return {
-        "ID": st.column_config.NumberColumn("ID", format="#%d", width="small"),
-        "Candidat": st.column_config.TextColumn("Candidat", width="medium"),
-        "Secteur": st.column_config.TextColumn("Secteur", width="medium"),
-        "Fonction": st.column_config.TextColumn("Fonction", width="large"),
-        "Expérience": st.column_config.TextColumn("Expérience", width="medium"),
-        "Études": st.column_config.TextColumn("Études", width="medium"),
-        "Score format": st.column_config.ProgressColumn("Score format", min_value=0, max_value=100, format="%d",
-                                                       help="Indicateur de lisibilité et de présentation du CV, pas une note du candidat."),
-        "Confiance extraction (%)": st.column_config.ProgressColumn("Confiance extraction (%)", min_value=0, max_value=100, format="%d %%",
-                                                                   help="Estimation de la qualité d'extraction du document."),
-        "Compétences": st.column_config.ListColumn("Compétences", width="large"),
-        "Reçu le": st.column_config.DatetimeColumn("Reçu le", format="DD/MM/YYYY HH:mm"),
-    }
+def _recent_table(rows):
+    with st.container(border=True, key="card-recent-flush"):
+        st.html(card_head("Derniers dossiers"))
+        grid = "grid-template-columns: minmax(180px,2.2fr) 1.4fr .8fr 1.2fr 1fr"
+        st.html(f'<div class="so-thead" style="{grid}"><span>Candidat</span><span>Famille</span><span>Reçu le</span>'
+                f'<span>Score</span><span class="r" style="text-align:right">Statut</span></div>')
+        for r in rows[:5]:
+            with st.container(key=f"click-row-dash-{r['id']}"):
+                st.html(f'<div class="so-tr" style="{grid}"><div class="who"><div><b>{esc(r["name"] or "Nom non détecté")}</b>'
+                        f'<span class="so-mono">{ref(r["id"])} · {esc(role_line(r))}</span></div></div>'
+                        f'<span>{esc(r["sector"])}</span><span class="so-tnum">{esc(fmt_short(r["created_at"]))}</span>'
+                        f'<span>{meter(r["score"] or 0)} <span class="so-tnum" style="color:#0F294A;margin-left:6px">'
+                        f'{esc(r["score"] if r["score"] is not None else "—")}</span></span>'
+                        f'<span class="r">{review_tag(r["review"], store.REVIEW_LABELS)}</span></div>')
+                if st.button("Ouvrir", key=f"dash-row-{r['id']}"):
+                    goto("cvtheque", id=r["id"])
+        with st.container(horizontal=True, horizontal_alignment="right", key="dash-all-row"):
+            if st.button("Tous les dossiers", icon=":material/arrow_forward:", type="tertiary", key="dash_all"):
+                goto("cvtheque")
+
+
+def _coverage_card(rows):
+    with st.container(border=True, key="card-coverage"):
+        st.html(card_head("Couverture des compétences"))
+        lines = []
+        for domain in quality.SKILL_DOMAINS:
+            strong = sum(1 for r in rows if r["domains"].get(domain, 0) >= 2)
+            segs = min(3, strong)
+            word = "Forte" if strong >= 3 else "Partielle" if strong else "Absente"
+            cells = "".join(f'<i class="{"on" if i < segs else ""}"></i>' for i in range(3))
+            lines.append(f'<div class="so-cov"><span>{esc(domain)}</span><span class="segs">{cells}</span>'
+                         f'<span class="lv {"off" if not strong else ""}">{word}</span></div>')
+        st.html("".join(lines))
+        st.caption("Profils dont le CV mentionne plusieurs éléments du domaine.")
+        if st.button("Obtenir la synthèse détaillée", icon=":material/auto_awesome:", key="dash_cov_ask", width="stretch"):
+            ask_sothemia("Fais une synthèse détaillée de la couverture des compétences du vivier : domaines forts, "
+                         "domaines faibles et profils à examiner en priorité.")
 
 
 # --------------------------------------------------------------------------- CVthèque
 
 _FILTER_DEFAULTS = {
-    "cv_q": "", "cv_review": [], "cv_valid": "Toutes", "cv_sector": [],
-    "cv_function": "Toutes", "cv_experience": "Tous", "cv_education": "Tous",
-    "cv_diploma": "Tous", "cv_conf": "Toutes", "cv_min_score": 0,
-    "cv_skill": "Toutes", "cv_page": 1,
+    "cv_q": "", "cv_status": "Tous", "cv_family": "Toutes les familles", "cv_sort": "Plus récents",
+    "cv_function": "Toutes", "cv_experience": "Tous", "cv_education": "Tous", "cv_diploma": "Tous",
+    "cv_conf": "Toutes", "cv_valid": "Toutes", "cv_min_score": 0, "cv_skill": "Toutes", "cv_page": 1,
 }
+_SORTS = ["Plus récents", "Expérience", "Score"]
 
 
 def _reset_filters():
@@ -607,220 +785,252 @@ def _reset_filters():
         st.session_state[key] = value
 
 
+def _close_panel():
+    st.query_params.pop("id", None)
+
+
+def _select(cid):
+    st.query_params["id"] = str(cid)
+
+
 def page_cvtheque(app):
     for key, value in _FILTER_DEFAULTS.items():
         st.session_state.setdefault(key, value)
     everything = fetch_candidates()
-    actions = header_with_actions("CVthèque", f"{plural(len(everything), 'dossier')} · {store.backend_name()}")
-    with actions:
-        st.download_button("Exporter CSV", csv_bytes(export_frame(everything)), "cvtheque_sothema.csv", "text/csv",
-                           icon=":material/download:", disabled=not everything, key="cv_export_all",
-                           on_click=_log_export, args=("export_csv", len(everything)))
-        if st.button("Importer des CV", icon=":material/upload_file:", type="primary", key="cv_import"):
-            goto("import")
+    raw_id = st.query_params.get("id", "")
+    selected = next((r for r in everything if str(r["id"]) == raw_id), None)
 
-    if not everything:
-        with st.container(border=True, key="card-cv-empty"):
-            empty_state("group", "Aucun CV dans la CVthèque",
-                        "Les CV importés apparaissent ici uniquement après extraction, analyse et enregistrement "
-                        "réussis dans le stockage configuré.")
-            with st.container(horizontal_alignment="center"):
-                if st.button("Importer des CV", icon=":material/upload_file:", type="primary", key="cv_empty_import"):
-                    goto("import")
-            st.space("small")
-        return
-
-    with st.container(border=True, key="card-cv-table"):
-        with st.container(horizontal=True, vertical_alignment="bottom"):
-            st.text_input("Rechercher", key="cv_q", placeholder="Nom, e-mail, compétence, texte du CV…",
-                          icon=":material/search:", width=340)
-            st.multiselect("Statut RH", list(store.REVIEW_LABELS), key="cv_review",
-                           format_func=store.REVIEW_LABELS.get, placeholder="Tous", width=210)
-            sectors = sorted({r["sector"] for r in everything}, key=str.lower)
-            functions = sorted({r["function"] for r in everything if r["function"] != "À vérifier"}, key=str.lower)
-            experience_levels = ["Débutant / junior", "Intermédiaire", "Senior / expert", "À vérifier"]
-            education_levels = ["Bac / formation professionnelle", "Bac+2 / technicien supérieur",
-                                "Licence / bachelor", "Master / ingénieur", "Doctorat", "À vérifier"]
-            diplomas = sorted({r["diploma"] for r in everything if r["diploma"] != "À vérifier"}, key=str.lower)
-            st.multiselect("Secteur", sectors, key="cv_sector", placeholder="Tous", width=220)
-            st.selectbox("Fonction", ["Toutes"] + functions, key="cv_function", width=220)
-            st.selectbox("Expérience", ["Tous"] + experience_levels, key="cv_experience", width=190)
-        with st.container(horizontal=True, vertical_alignment="bottom"):
-            st.selectbox("Niveau d'études", ["Tous"] + education_levels, key="cv_education", width=230)
-            st.selectbox("Diplôme / formation", ["Tous"] + diplomas, key="cv_diploma", width=260)
-
-        terms, ignored = quality.sanitize_query(st.session_state.cv_q)
-        if ignored:
-            st.warning(f"Termes ignorés : {', '.join(md(t) for t in ignored)}. L'âge, le genre, la nationalité, la "
-                       "situation familiale et la photo ne sont jamais utilisés pour rechercher ou classer.",
-                       title="Critères protégés ignorés", icon=":material/shield:")
-        rows = fetch_candidates(terms) if terms else everything
-        rows = [r for r in rows if _matches(r)]
-
-        with st.expander("Contrôles qualité (facultatif)", expanded=False):
-            st.caption("La confiance mesure la qualité d’extraction et le score mesure le format du CV. Ce ne sont pas des mesures de valeur professionnelle.")
-            st.selectbox("Qualité d'extraction", ["Toutes", "À vérifier (< 60 %)", "Lisible (≥ 60 %)"],
-                         key="cv_conf", width=240)
-            st.slider("Score de format minimum", 0, 100, step=5, key="cv_min_score", width=300)
-            st.selectbox("Validation de l'analyse", ["Toutes", "À valider", "Validées"],
-                         key="cv_valid", width=220)
-            skills = sorted({s for r in everything for s in r["skills"]}, key=str.lower)
-            st.selectbox("Compétence précise", ["Toutes"] + skills, key="cv_skill", width=300)
-            rows = [r for r in rows if _matches(r)]
-
-        active = sum(st.session_state[k] != v for k, v in _FILTER_DEFAULTS.items())
-        with st.container(horizontal=True, vertical_alignment="center"):
-            st.caption(f"{plural(len(rows), 'résultat')} · uniquement des CV importés")
-            if active:
-                st.button("Réinitialiser", type="tertiary", on_click=_reset_filters, key="cv_reset")
-
-        if not rows:
-            empty_state("search_off", "Aucun résultat",
-                        "Aucun dossier ne correspond à la recherche ou aux filtres actifs.")
-            with st.container(horizontal_alignment="center"):
-                st.button("Effacer la recherche et les filtres", on_click=_reset_filters, key="cv_clear")
-            st.space("small")
-            return
-
-        total_rows = len(rows)
-        page_size = 20
-        total_pages = max(1, (total_rows + page_size - 1) // page_size)
-        cur_page = min(max(1, st.session_state.get("cv_page", 1)), total_pages)
-        st.session_state.cv_page = cur_page
-
-        if total_pages > 1:
-            p_top1, p_top2, p_top3 = st.columns([2, 6, 2], vertical_alignment="center")
-            with p_top1:
-                if st.button("← Précédent", disabled=cur_page <= 1, key="cv_page_prev_top"):
-                    st.session_state.cv_page = cur_page - 1
-                    st.rerun()
-            with p_top2:
-                st.markdown(f"<div style='text-align: center; color: #475569; font-size: 0.95rem; font-weight: 500;'>"
-                            f"Page <b>{cur_page}</b> sur <b>{total_pages}</b> "
-                            f"<span style='color: #94a3b8;'>({total_rows} profils)</span></div>", unsafe_allow_html=True)
-            with p_top3:
-                if st.button("Suivant →", disabled=cur_page >= total_pages, key="cv_page_next_top"):
-                    st.session_state.cv_page = cur_page + 1
-                    st.rerun()
-
-        start_idx = (cur_page - 1) * page_size
-        end_idx = min(start_idx + page_size, total_rows)
-        page_items = rows[start_idx:end_idx]
-
-        selected_ids = set()
-        with st.container(border=True, key="card-cv-profiles"):
-            for profile_row in page_items:
-                with st.container(border=True, key=f"cv_profile_{profile_row['id']}"):
-                    top = st.container(horizontal=True, vertical_alignment="center")
-                    with top:
-                        st.markdown(f"### {md(profile_row['name'] or 'Nom non détecté')} · #{profile_row['id']}")
-                        st.badge(store.REVIEW_LABELS.get(profile_row["review"], profile_row["review"]))
-                        st.badge(profile_row["sector"])
-                        st.badge(profile_row["experience_level"])
-                    st.caption(" · ".join(filter(None, [profile_row["function"], profile_row["education_level"],
-                                                           profile_row["diploma"], fmt_dt(profile_row["created_at"])])))
-                    profile = profile_row.get("ai_profile") or {}
-                    contacts = [profile_row["email"] or profile.get("email"), profile_row["phone"] or profile.get("phone"),
-                                profile_row["location"] or profile.get("location")]
-                    st.caption(" · ".join(md(value) for value in contacts if value) or "Coordonnées : à vérifier dans le CV")
-                    if profile.get("profile_summary"):
-                        st.write(md(profile["profile_summary"]))
-                    profile_details = []
-                    if profile.get("languages"):
-                        profile_details.append("Langues : " + ", ".join(profile["languages"]))
-                    if profile.get("education"):
-                        profile_details.append("Formation : " + "; ".join(profile["education"]))
-                    if profile_details:
-                        st.caption(" · ".join(md(value) for value in profile_details))
-                    links = [("LinkedIn", profile.get("linkedin")), ("GitHub", profile.get("github")),
-                             ("Portfolio", profile.get("portfolio"))]
-                    safe_links = [(label, value) for label, value in links
-                                  if isinstance(value, str) and value.startswith("https://")]
-                    if safe_links:
-                        with st.container(horizontal=True):
-                            for label, url in safe_links:
-                                st.link_button(label, url, help=f"Ouvrir le {label} extrait du CV")
-                    with st.container(horizontal=True, vertical_alignment="center"):
-                        st.caption("Compétences : " + (", ".join(profile_row["skills"][:8]) or "non détectées"))
-                        st.caption("Extraction à vérifier" if profile_row["low_conf"] or not profile else "Profil extrait · vérification RH requise")
-                        if st.button("Ouvrir le dossier", icon=":material/open_in_new:", key=f"cv_profile_open_{profile_row['id']}"):
-                            goto("dossier", id=profile_row["id"])
-                        if st.checkbox("Sélectionner", key=f"cv_profile_select_{profile_row['id']}"):
-                            selected_ids.add(profile_row["id"])
-
-        if total_pages > 1:
-            p_bot1, p_bot2, p_bot3 = st.columns([2, 6, 2], vertical_alignment="center")
-            with p_bot1:
-                if st.button("← Précédent", disabled=cur_page <= 1, key="cv_page_prev_bot"):
-                    st.session_state.cv_page = cur_page - 1
-                    st.rerun()
-            with p_bot2:
-                st.markdown(f"<div style='text-align: center; color: #475569; font-size: 0.95rem; font-weight: 500;'>"
-                            f"Page <b>{cur_page}</b> sur <b>{total_pages}</b></div>", unsafe_allow_html=True)
-            with p_bot3:
-                if st.button("Suivant →", disabled=cur_page >= total_pages, key="cv_page_next_bot"):
-                    st.session_state.cv_page = cur_page + 1
-                    st.rerun()
-
-        selected = [r for r in rows if r["id"] in selected_ids]
     if selected:
-        _bulk_bar(selected)
+        main, panel = st.columns([2.9, 1], gap="small")
+    else:
+        main, panel = st.container(), None
+
+    with main:
+        actions = header_with_actions("CVthèque")
+        with actions:
+            if is_manager():
+                st.download_button("Exporter", csv_bytes(export_frame(everything)), "cvtheque_sothema.csv", "text/csv",
+                                   icon=":material/download:", disabled=not everything, key="cv_export_all",
+                                   on_click=_log_export, args=("export_csv", len(everything)))
+            if st.button("Importer des CV", icon=":material/upload_file:", type="primary", key="cv_import"):
+                goto("import")
+        if not everything:
+            with st.container(border=True, key="card-cv-empty"):
+                empty_state("users", "Aucun CV dans la CVthèque",
+                            "Les CV apparaissent ici après extraction, analyse et validation RH dans l'import.")
+                with st.container(horizontal_alignment="center"):
+                    if st.button("Importer des CV", icon=":material/upload_file:", type="primary", key="cv_empty_import"):
+                        goto("import")
+                st.space("small")
+            return
+        rows = _cv_toolbar(everything)
+        _cv_table(rows, selected, compact=bool(selected))
+    if selected and panel is not None:
+        with panel:
+            _cv_panel(app, selected)
+
+
+def _cv_toolbar(everything):
+    with st.container(horizontal=True, vertical_alignment="center", key="cv-toolbar"):
+        st.text_input("Rechercher", key="cv_q", placeholder="Nom, compétence, ville…", icon=":material/search:",
+                      label_visibility="collapsed", width=280)
+        st.segmented_control("Statut", ["Tous", *store.REVIEW_LABELS], key="cv_status", required=True,
+                             format_func=lambda k: "Tous" if k == "Tous" else store.REVIEW_LABELS[k],
+                             label_visibility="collapsed")
+        families = ["Toutes les familles"] + sorted({r["sector"] for r in everything if r["sector"] != "À vérifier"},
+                                                    key=str.lower)
+        if st.session_state.cv_family not in families:
+            st.session_state.cv_family = "Toutes les familles"
+        st.selectbox("Famille de métier", families, key="cv_family", label_visibility="collapsed", width=210)
+        st.selectbox("Trier", _SORTS, key="cv_sort", label_visibility="collapsed", width=150)
+        with st.popover("Filtres", icon=":material/tune:"):
+            functions = sorted({r["function"] for r in everything if r["function"] != "À vérifier"}, key=str.lower)
+            diplomas = sorted({r["diploma"] for r in everything if r["diploma"] != "À vérifier"}, key=str.lower)
+            skills = sorted({s for r in everything for s in r["skills"]}, key=str.lower)
+            st.selectbox("Fonction", ["Toutes"] + functions, key="cv_function")
+            st.selectbox("Expérience", ["Tous", *_EXPERIENCE_ORDER], key="cv_experience")
+            st.selectbox("Niveau d'études", ["Tous", *_EDUCATION_LEVELS, "À vérifier"], key="cv_education")
+            st.selectbox("Diplôme / formation", ["Tous"] + diplomas, key="cv_diploma")
+            st.selectbox("Compétence précise", ["Toutes"] + skills, key="cv_skill")
+            st.selectbox("Qualité d'extraction", ["Toutes", "À vérifier (< 60 %)", "Lisible (≥ 60 %)"], key="cv_conf")
+            st.selectbox("Validation de l'analyse", ["Toutes", "À valider", "Validées"], key="cv_valid")
+            st.slider("Score indicatif minimum", 0, 100, step=5, key="cv_min_score")
+            st.button("Réinitialiser les filtres", on_click=_reset_filters, key="cv_reset_pop", type="tertiary")
+
+    terms, ignored = quality.sanitize_query(st.session_state.cv_q)
+    if ignored:
+        st.warning(f"Termes ignorés : {', '.join(md(t) for t in ignored)}. L'âge, le genre, la nationalité, la situation "
+                   "familiale et la photo ne sont jamais utilisés pour rechercher ou classer.",
+                   icon=":material/shield:")
+    rows = fetch_candidates(terms) if terms else everything
+    rows = [r for r in rows if _matches(r)]
+    sort = st.session_state.cv_sort
+    if sort == "Expérience":
+        rows.sort(key=lambda r: (_EXPERIENCE_ORDER.get(r["experience_level"], 9), -(r["id"] or 0)))
+    elif sort == "Score":
+        rows.sort(key=lambda r: (-(r["score"] or 0), -(r["id"] or 0)))
+    return rows
 
 
 def _matches(r):
     s = st.session_state
-    if s.cv_review and r["review"] not in s.cv_review:
+    status = s.get("cv_status", "Tous")
+    if status != "Tous" and r["review"] != status:
         return False
-    if s.cv_sector and r["sector"] not in s.cv_sector:
+    if s.get("cv_review") and r["review"] not in s.cv_review:
         return False
-    if s.cv_function != "Toutes" and r["function"] != s.cv_function:
+    family = s.get("cv_family", "Toutes les familles")
+    if family != "Toutes les familles" and r["sector"] != family:
         return False
-    if s.cv_experience != "Tous" and r["experience_level"] != s.cv_experience:
+    if s.get("cv_sector") and r["sector"] not in s.cv_sector:
         return False
-    if s.cv_education != "Tous" and r["education_level"] != s.cv_education:
+    if s.get("cv_function", "Toutes") != "Toutes" and r["function"] != s.cv_function:
         return False
-    if s.cv_diploma != "Tous" and r["diploma"] != s.cv_diploma:
+    if s.get("cv_experience", "Tous") != "Tous" and r["experience_level"] != s.cv_experience:
         return False
-    if s.cv_conf == "À vérifier (< 60 %)" and not r["low_conf"]:
+    if s.get("cv_education", "Tous") != "Tous" and r["education_level"] != s.cv_education:
         return False
-    if s.cv_conf.startswith("Lisible") and r["low_conf"]:
+    if s.get("cv_diploma", "Tous") != "Tous" and r["diploma"] != s.cv_diploma:
         return False
-    if s.cv_valid == "À valider" and r["reviewed_by"]:
+    conf = s.get("cv_conf", "Toutes")
+    if conf == "À vérifier (< 60 %)" and not r["low_conf"]:
         return False
-    if s.cv_valid == "Validées" and not r["reviewed_by"]:
+    if conf.startswith("Lisible") and r["low_conf"]:
         return False
-    if s.cv_skill != "Toutes" and s.cv_skill not in r["skills"]:
+    if s.get("cv_valid") == "À valider" and r["reviewed_by"]:
         return False
-    if s.cv_min_score and (r["score"] or 0) < s.cv_min_score:
+    if s.get("cv_valid") == "Validées" and not r["reviewed_by"]:
+        return False
+    if s.get("cv_skill", "Toutes") != "Toutes" and s.cv_skill not in r["skills"]:
+        return False
+    if s.get("cv_min_score") and (r["score"] or 0) < s.cv_min_score:
         return False
     return True
 
 
-def _bulk_bar(selected):
-    ids = [r["id"] for r in selected]
-    with st.container(border=True, key="card-cv-bulk"):
+def _cv_table(rows, selected, compact=False):
+    total = len(rows)
+    page_size = 20
+    pages = max(1, (total + page_size - 1) // page_size)
+    page = min(max(1, st.session_state.get("cv_page", 1)), pages)
+    st.session_state.cv_page = page
+    items = rows[(page - 1) * page_size: page * page_size]
+    if compact:
+        grid = "grid-template-columns: minmax(170px,2.3fr) 1fr .6fr 1.5fr 1.2fr .8fr"
+        heads = ["Candidat", "Ville", "Exp.", "Score", "Statut", "Ajouté"]
+    else:
+        grid = "grid-template-columns: minmax(200px,2.4fr) 1.5fr 1fr .6fr 1.4fr 1.2fr .8fr"
+        heads = ["Candidat", "Famille", "Ville", "Exp.", "Score", "Statut", "Ajouté"]
+
+    with st.container(border=True, key="card-cvtable-flush"):
+        st.html(f'<div class="so-thead" style="{grid}">' + "".join(
+            f'<span{" style=\"text-align:right\"" if h == "Ajouté" else ""}>{h}</span>' for h in heads) + "</div>")
+        if not items:
+            empty_state("search", "Aucun résultat", "Aucun dossier ne correspond à la recherche ou aux filtres actifs.")
+            with st.container(horizontal_alignment="center"):
+                st.button("Réinitialiser les filtres", on_click=_reset_filters, key="cv_clear")
+            st.space("small")
+        for r in items:
+            cells = [
+                f'<div class="who">{avatar(initials(r["name"], "?"), "sm")}<div><b>{esc(r["name"] or "Nom non détecté")}</b>'
+                f'<span>{esc(role_line(r))}</span></div></div>',
+            ]
+            if not compact:
+                cells.append(f'<span>{esc(r["sector"])}</span>')
+            cells += [
+                f'<span>{esc(r["location"] or "—")}</span>',
+                f'<span>{esc(_EXPERIENCE_SHORT.get(r["experience_level"], "—"))}</span>',
+                f'<span>{meter(r["score"] or 0)}<span class="so-tnum" style="color:#0F294A;margin-left:8px">'
+                f'{esc(r["score"] if r["score"] is not None else "—")}</span></span>',
+                f'<span>{review_tag(r["review"], store.REVIEW_LABELS)}</span>',
+                f'<span class="r date"><b class="so-tnum">{esc(fmt_short(r["created_at"]))}</b>'
+                f'<span class="so-mono">{ref(r["id"])}</span></span>',
+            ]
+            sel = " sel" if selected and selected["id"] == r["id"] else ""
+            with st.container(key=f"click-row-cv-{r['id']}"):
+                st.html(f'<div class="so-tr{sel}" style="{grid}">' + "".join(cells) + "</div>")
+                st.button("Sélectionner", key=f"cv-row-{r['id']}", on_click=_select, args=(r["id"],))
+        with st.container(horizontal=True, vertical_alignment="center", key="cv-foot"):
+            st.html(f'<div class="so-tfoot">{len(items) + (page - 1) * page_size if items else 0} sur '
+                    f'{plural(total, "dossier")}</div>')
+            if pages > 1:
+                if st.button("Précédent", icon=":material/chevron_left:", type="tertiary", disabled=page <= 1, key="cv_prev"):
+                    st.session_state.cv_page = page - 1
+                    st.rerun()
+                st.caption(f"Page {page} / {pages}")
+                if st.button("Suivant", icon=":material/chevron_right:", type="tertiary", disabled=page >= pages, key="cv_next"):
+                    st.session_state.cv_page = page + 1
+                    st.rerun()
+
+
+def _cv_panel(app, r):
+    with st.container(key="so-panel"):
+        head_l, head_r = st.columns([4, 1], vertical_alignment="center")
+        head_l.html(f'<span class="so-mono">{ref(r["id"])}</span>')
+        head_r.button(":material/close:", key="panel_close", type="tertiary", on_click=_close_panel, help="Fermer la fiche")
+        st.html(f'<div class="so-pn-id">{avatar(initials(r["name"], "?"), "lg")}<div><h2>{esc(r["name"] or "Nom non détecté")}</h2>'
+                f'<div class="role">{esc(role_line(r))}</div>{review_tag(r["review"], store.REVIEW_LABELS)}</div></div>'
+                f'<div class="so-pn-grid">'
+                f'<div>{label("Ville")}<b>{icon("map-pin", 13) + " " if r["location"] else ""}{esc(r["location"] or "Non précisée")}</b></div>'
+                f'<div>{label("Expérience")}<b>{esc(r["experience_level"])}</b></div>'
+                f'<div>{label("Formation")}<b>{esc(r["diploma"])}</b></div>'
+                f'<div>{label("Source")}<b>{esc(r["source"] or "Non renseignée")}</b></div></div>')
+        score = r["score"] or 0
+        domains = "".join(
+            f'<div class="row {"off" if not n else ""}"><span>{esc(d)}</span>{level(n)}</div>' for d, n in r["domains"].items())
+        st.html(f'<div class="so-pn-sec"><div class="row" style="padding:0 0 10px">{label("Score indicatif")}'
+                f'<span><b class="so-tnum">{esc(r["score"] if r["score"] is not None else "—")}</b>'
+                f'<span class="so-mono">/100</span></span></div>{meter(score, 25)}'
+                f'<div style="margin-top:20px">{label("Compétences repérées")}</div>{domains}</div>')
+        quotes = r["evidence"] or [(s, "") for s in r["skills"][:3]]
+        if quotes:
+            quote_icon = icon("quote", 13)
+            blocks = []
+            for domain, quote in quotes:
+                body = f"<p>{quote_icon}<span>{esc(quote)}</span></p>" if quote else ""
+                blocks.append(f'<div class="so-quote"><b>{esc(domain)}</b>{body}</div>')
+            st.html('<div class="so-pn-sec">' + label("Extraits du CV") + "".join(blocks) + "</div>")
+        if r["low_conf"] or r["probable_dup"]:
+            notes = []
+            if r["low_conf"]:
+                notes.append(f"Extraction à vérifier ({round((r['confidence'] or 0) * 100)} %).")
+            if r["probable_dup"]:
+                notes.append("Même e-mail qu'un autre dossier : doublon probable.")
+            st.warning(" ".join(notes), icon=":material/warning:")
+        st.html(f'<div style="margin-top:16px">{label("Document source")}</div>')
+        row = store.get_candidate(r["id"])
+        original = store.get_original_file(dict(row)) if row else None
+        mime = document_extractor.FILE_MIME_TYPES.get(r["file_type"], "application/octet-stream")
+        st.download_button(f"{r['file']} · {human_size(r['size'])}", original or b"", r["file"] or "cv", mime,
+                           icon=":material/description:", key=f"panel_dl_{r['id']}", disabled=not original,
+                           width="stretch", on_click=lambda: store.log_event("original_downloaded", r["id"], None, actor()))
+        keys = list(store.REVIEW_LABELS)
         with st.container(horizontal=True, vertical_alignment="bottom"):
-            st.markdown(f"**{plural(len(ids), 'dossier sélectionné', 'dossiers sélectionnés')}**")
-            if len(ids) == 1 and st.button("Ouvrir le dossier", icon=":material/open_in_new:", type="primary",
-                                           key="cv_open"):
-                goto("dossier", id=ids[0])
-            status = st.selectbox("Changer le statut RH", list(store.REVIEW_LABELS), format_func=store.REVIEW_LABELS.get,
-                                  key="cv_bulk_status", width=220)
-            if st.button("Appliquer", key="cv_bulk_apply"):
-                store.set_review(ids, status, actor())
-                st.toast(f"{plural(len(ids), 'dossier')} → « {store.REVIEW_LABELS[status]} »", icon=":material/check:")
+            status = st.selectbox("Statut RH", keys, index=keys.index(r["review"]) if r["review"] in keys else 0,
+                                  format_func=store.REVIEW_LABELS.get, key=f"panel_status_{r['id']}")
+            if st.button("Appliquer", key=f"panel_status_go_{r['id']}", disabled=status == r["review"]):
+                store.set_review([r["id"]], status, actor())
+                st.toast(f"Statut → « {store.REVIEW_LABELS[status]} »", icon=":material/check:")
                 st.rerun()
-            st.download_button("Exporter la sélection", csv_bytes(export_frame(selected)), "selection_sothema.csv",
-                               "text/csv", icon=":material/download:", key="cv_bulk_export",
-                               on_click=_log_export, args=("export_csv", len(selected)))
-            if st.button("Supprimer", icon=":material/delete:", key="cv_bulk_delete"):
-                confirm_delete(ids)
+        st.space("small")
+        with st.container(horizontal=True):
+            if st.button("Analyser avec SothemIA", icon=":material/auto_awesome:", type="primary", key="panel_ask"):
+                ask_sothemia(f"Présente le profil du candidat #{r['id']} : points forts étayés par le CV et points à "
+                             "vérifier en entretien.")
+            if st.button("Entretien", icon=":material/record_voice_over:", key="panel_guide"):
+                ask_sothemia(f"Prépare un guide d'entretien structuré pour le candidat #{r['id']} "
+                             f"({role_line(r)}), avec séquences, signaux attendus et questions numérotées.")
+        if st.button("Ouvrir le dossier complet", icon=":material/open_in_new:", type="tertiary", key="panel_full"):
+            goto("dossier", id=r["id"])
 
 
 @st.dialog("Supprimer des dossiers")
 def confirm_delete(ids):
+    if not is_manager():
+        st.error("Seul un administrateur RH peut supprimer des dossiers.")
+        return
     data_location = "Supabase Postgres et son Storage privé" if store.backend_name() == "supabase" else "base locale"
-    st.write(f"{plural(len(ids), 'dossier')} ({', '.join(f'#{i}' for i in ids)}) : fiche, CV original et analyses "
+    st.write(f"{plural(len(ids), 'dossier')} ({', '.join(ref(i) for i in ids)}) : fiche, CV original et analyses "
              f"seront supprimés de {data_location}. L'opération est tracée dans le journal d'audit et ne peut pas "
              "être annulée.")
     typed = st.text_input("Tapez SUPPRIMER pour confirmer", key="so_delete_confirm") if len(ids) > 1 else "SUPPRIMER"
@@ -831,251 +1041,292 @@ def confirm_delete(ids):
             try:
                 store.delete_candidates(ids, actor())
             except Exception as exc:
-                message = f"Suppression effectuée avec un problème de stockage : {exc}"
+                message = "Suppression effectuée, mais le nettoyage du stockage a échoué."
                 if "records were deleted" in str(exc):
                     message += " Réessayez le nettoyage des CV orphelins dans Supabase Storage."
                 st.error(message)
                 return
             st.session_state["so_flash"] = f"{plural(len(ids), 'dossier')} supprimé(s)."
+            st.query_params.pop("id", None)
             goto("cvtheque")
 
 
 @st.dialog("Purger toute la CVthèque")
 def confirm_purge_all():
-    st.warning("Attention : cette action supprimera définitivement tous les candidats, scores, compétences et CV stockés. "
-               "Votre compte administrateur RH sera conservé.", icon=":material/warning:")
+    if not is_manager():
+        st.error("Seul un administrateur RH peut purger la CVthèque.")
+        return
+    st.warning("Cette action supprime définitivement tous les candidats, analyses et CV stockés. Les comptes RH sont "
+               "conservés.", icon=":material/warning:")
     typed = st.text_input("Tapez PURGER pour confirmer", key="so_purge_all_confirm")
     with st.container(horizontal=True, horizontal_alignment="right"):
         if st.button("Annuler", key="so_purge_cancel"):
             st.rerun()
         if st.button("Confirmer la purge", type="primary", disabled=typed != "PURGER", key="so_purge_go"):
             store.purge_all_candidates(actor=actor())
-            st.session_state["so_flash"] = "La CVthèque a été vidée avec succès."
+            st.session_state["so_flash"] = "La CVthèque a été vidée."
             st.rerun()
 
 
 # --------------------------------------------------------------------------- import
 
+_STEPS = ["Réception", "Extraction du texte", "Structuration", "Contrôle doublons"]
+
+
 def page_import(app):
-    st.session_state.setdefault("import_results", [])
+    st.session_state.setdefault("import_queue", [])
     st.session_state.setdefault("uploader_round", 0)
-    backend_label = "Supabase + Storage" if store.backend_name() == "supabase" else "SQLite"
-    page_header("Importer des CV", f"Traitement synchrone. Un dossier n'est créé qu'après extraction, "
-                f"analyse et écriture dans {backend_label} réussies.", crumbs=["CVthèque", "Import"])
-    main, side = st.columns([8, 4])
-    with main:
-        with st.container(border=True, key="card-import-upload"):
-            files = st.file_uploader("Déposer des CV", type=SUPPORTED_UPLOAD_EXTENSIONS, accept_multiple_files=True,
-                                     key=f"so_uploader_{st.session_state.uploader_round}",
-                                     help="PDF, DOCX, PNG, JPG/JPEG, TIFF, BMP, GIF ou WebP · 10 Mo maximum par fichier. Les images sont lues par OCR.")
-            option = st.selectbox("Critères de poste (facultatif)", role_options(app.job_roles), key="import_role",
-                                  help="Sans critères, la composante « compétences requises » du score n'est pas évaluée.")
-            run = st.button(f"Analyser et enregistrer {plural(len(files or []), 'fichier')}", type="primary",
-                            icon=":material/play_arrow:", disabled=not files, key="import_run")
-        if run and files:
-            role_info, label = role_from_option(app.job_roles, option)
-            outcomes = []
-            for uploaded in files:
-                with st.status(f"{uploaded.name} — reçu", expanded=True) as status:
-                    outcome = ingest_file(app, uploaded.name, uploaded.getvalue(), role_info, label, status.write)
-                    status.update(label=f"{uploaded.name} — {_OUTCOME_LABEL[outcome['outcome']]}",
-                                  state="complete" if outcome["outcome"] == "saved" else "error", expanded=False)
-                outcomes.append(outcome)
-            st.session_state.import_results = outcomes + st.session_state.import_results
-            st.session_state.uploader_round += 1
-        _import_results()
+    actions = header_with_actions("Importer des CV")
+    with actions:
+        if st.button("Voir la CVthèque", key="import_to_cv"):
+            goto("cvtheque")
+
+    main, side = st.columns([8, 4], gap="medium")
     with side:
-        with st.container(border=True, key="card-import-controls"):
-            st.subheader("Contrôles appliqués")
-            st.html('<dl class="so-kv">'
-                    '<dt>Formats</dt><dd>PDF, DOCX et images PNG/JPG/TIFF/BMP/GIF/WebP (signature vérifiée)</dd>'
-                    '<dt>Taille</dt><dd>10 Mo maximum, fichiers vides refusés</dd>'
-                    '<dt>Doublon exact</dt><dd>Empreinte SHA-256 identique → refusé, lien vers l\'existant</dd>'
-                    '<dt>Doublon probable</dt><dd>Même e-mail qu\'un dossier existant → avertissement</dd>'
-                    '<dt>Faible confiance</dt><dd>Moins de 60 % des champs clés lus → vérification RH</dd>'
-                    '<dt>Données sensibles</dt><dd>Âge, genre, nationalité, situation familiale et photo exclus '
-                    'du texte évalué</dd></dl>')
-        with st.container(border=True, key="card-import-engine"):
-            st.subheader("Moteur d'analyse")
-            st.markdown(":gray-badge[:material/memory: ResumeAnalyzer · local] — aucun envoi externe à l'import.")
-            for name, ok, model in ai_providers(app):
-                st.markdown(f"{':green-badge[Clé configurée]' if ok else ':orange-badge[Clé manquante]'} {name}"
-                            + (f" · `{model}`" if ok and model else ""))
-            st.caption("L'analyse IA est facultative et se lance depuis chaque dossier, sur un texte pseudonymisé.")
-        local_data_dir = Path("data")
-        if local_data_dir.exists():
-            import glob as py_glob
-            local_pdfs = py_glob.glob("data/*/*.pdf")
-            if local_pdfs:
-                with st.container(border=True, key="card-import-local-cvtheque"):
-                    st.subheader("CVthèque locale (data/)")
-                    db_count = store.candidate_count()
-                    st.markdown(
-                        f":material/folder: **{len(local_pdfs)} CV PDF** détectés (24 catégories métier)  \n"
-                        f":material/database: **{db_count}** dossier(s) enregistrés en base"
-                    )
-                    if db_count < len(local_pdfs):
-                        st.caption(f"Synchronisation en cours ({db_count}/{len(local_pdfs)} CV intégrés).")
-                    else:
-                        st.success("La CVthèque locale est intégralement synchronisée.", icon=":material/check_circle:")
+        source, option, use_ai = _import_settings(app)
+    with main:
+        with st.container(border=True, key="card-drop"):
+            st.html(f'<div class="so-drop"><div class="so-drop-ico">{brand_img("nav-import", 28)}</div>'
+                    f'<h3>Déposez vos CV ici</h3><p>PDF, Word ou image, jusqu\'à 10 Mo par fichier · import multiple accepté</p></div>')
+            files = st.file_uploader("Déposer des CV", type=SUPPORTED_UPLOAD_EXTENSIONS, accept_multiple_files=True,
+                                     key=f"so_uploader_{st.session_state.uploader_round}", label_visibility="collapsed")
+        if files:
+            role_info, criteria = role_from_option(app.job_roles, option)
+            for uploaded in files:
+                with st.status(f"{uploaded.name} — réception", expanded=False) as status:
+                    item = prepare_file(app, uploaded.name, uploaded.getvalue(), role_info, criteria, use_ai, status.write)
+                    item["source"] = source
+                    status.update(label=f"{uploaded.name} — {_QUEUE_LABEL[item['outcome']]}",
+                                  state="error" if item["outcome"] in ("error", "rejected") else "complete")
+                st.session_state.import_queue.insert(0, item)
+            st.session_state.uploader_round += 1
+            st.rerun()
+        _import_queue()
+    _import_history()
 
 
-_OUTCOME_LABEL = {"saved": "Prêt pour revue", "duplicate": "Doublon exact", "rejected": "Refusé", "error": "Erreur"}
+def _import_settings(app):
+    with st.container(border=True, key="card-import-settings"):
+        st.html(card_head("Paramètres d'import"))
+        source = st.selectbox("Source des candidatures", SOURCES, key="import_source")
+        option = st.selectbox("Famille de métier", role_options(app.job_roles, "Détection automatique"), key="import_role",
+                              help="Choisir un poste ajoute ses compétences requises au score indicatif.")
+        for title, body in (("Anonymiser avant analyse", "Âge, genre, nationalité, situation familiale et photo exclus."),
+                            ("Détecter les doublons", "Empreinte du fichier et e-mail comparés aux dossiers existants.")):
+            st.divider()
+            st.html(f'<div class="so-setrow"><div><b>{esc(title)}</b><span>{esc(body)}</span></div>'
+                    f'<span class="so-lock">{icon("lock", 13)} Imposé</span></div>')
+        st.divider()
+        ai_ready = bool(getattr(app.ai_analyzer, "openai_client", None))
+        use_ai = st.toggle("Extraire le profil avec l'IA", value=ai_ready, disabled=not ai_ready, key="import_ai",
+                           help="Champs présents uniquement, vérifiés contre le texte source. "
+                                + ("" if ai_ready else "Clé OpenAI non configurée sur ce serveur."))
+    return source, option, use_ai
 
 
-def ingest_file(app, filename, data, role_info, criteria_label, say):
-    """Validate → extract → analyze → persist → read back. Nothing is stored unless every step succeeds."""
+_QUEUE_LABEL = {"pending": "à valider", "saved": "indexé", "duplicate": "doublon exact", "rejected": "refusé",
+                "error": "erreur", "discarded": "rejeté"}
+
+
+def prepare_file(app, filename, data, role_info, criteria_label, use_ai, say):
+    """Validate → extract → analyse → duplicate check. Nothing is stored until RH validates."""
     name = Path(filename).name
     suffix = Path(name).suffix.lower().lstrip(".")
     sha = store.fingerprint(data) if data else ""
+    base = {"filename": name, "size": len(data or b""), "sha": sha}
 
-    def stop(kind, reason):
+    def stop(kind, reason, steps):
         try:
             store.log_event("ingestion_failed", details={"filename": name, "sha256": sha, "reason": reason}, actor=actor())
         except Exception:
             pass
         say(f":red[{md(reason)}]")
-        return {"outcome": kind, "filename": name, "message": reason}
+        return {**base, "outcome": kind, "message": reason, "steps": steps}
 
-    say("Reçu — contrôle du format, de la taille et de l'empreinte")
+    say("Réception — contrôle du format, de la taille et de l'empreinte")
     if suffix not in SUPPORTED_UPLOAD_EXTENSIONS:
-        return stop("rejected", "Format non pris en charge : PDF, DOCX, PNG, JPG/JPEG, TIFF, BMP, GIF ou WebP uniquement.")
+        return stop("rejected", "Format non pris en charge : PDF, DOCX, PNG, JPG/JPEG, TIFF, BMP, GIF ou WebP.", 0)
     if not data:
-        return stop("rejected", "Le fichier est vide.")
+        return stop("rejected", "Le fichier est vide.", 0)
     if len(data) > MAX_UPLOAD_BYTES:
-        return stop("rejected", "Le fichier dépasse la limite de 10 Mo.")
-    if suffix in {"pdf", "docx"} and ((suffix == "pdf" and not data.startswith(b"%PDF")) or (suffix == "docx" and not data.startswith(b"PK"))):
-        return stop("rejected", f"Le contenu ne correspond pas à un fichier {suffix.upper()}.")
+        return stop("rejected", "Le fichier dépasse la limite de 10 Mo.", 0)
+    if (suffix == "pdf" and not data.startswith(b"%PDF")) or (suffix == "docx" and not data.startswith(b"PK")):
+        return stop("rejected", f"Le contenu ne correspond pas à un fichier {suffix.upper()}.", 0)
     if suffix in SUPPORTED_IMAGE_EXTENSIONS:
         try:
             document_extractor.validate_image(name, data)
         except ValueError as exc:
-            return stop("rejected", str(exc))
-    existing = store.find_by_fingerprint(sha)
-    if existing:
-        store.log_event("duplicate_rejected", existing, {"filename": name, "existing_id": existing}, actor())
-        say(f":orange[Ce fichier exact est déjà enregistré (dossier #{existing}). Aucun dossier créé.]")
-        return {"outcome": "duplicate", "filename": name, "candidate_id": existing,
-                "message": f"Fichier identique au dossier #{existing} (empreinte SHA-256)."}
+            return stop("rejected", str(exc), 0)
 
-    say("Extraction de la mise en page (colonnes, tableaux, en-têtes)…")
+    say("Extraction du texte (colonnes, tableaux, en-têtes, OCR si nécessaire)…")
     try:
         extraction = document_extractor.extract_document(name, data, progress=say)
         raw = extraction.display_text or extraction.normalized_text or ""
-    except Exception as exc:  # extraction libraries raise many different types
-        return stop("error", f"Extraction impossible : {exc}")
+    except Exception:  # extraction libraries raise many different types
+        return stop("error", "Extraction impossible : le document est illisible ou protégé.", 1)
     if not raw.strip():
         reason = "Aucun texte exploitable (PDF scanné, image ou document protégé)."
         if not document_extractor.runtime_capabilities().get("tesseract"):
-            reason += " Le moteur OCR Tesseract n'est pas installé sur ce serveur."
-        return stop("error", reason)
-    if extraction.warnings:
-        say(":orange[Attention : " + ", ".join(extraction.warnings) + "]")
+            reason += " Le moteur OCR n'est pas installé sur ce serveur."
+        return stop("error", reason, 1)
 
-    profile_result = {"profile": {}}
-    profile_warning = None
-
-    say("Analyse par le moteur local (attributs protégés exclus du texte évalué)…")
+    say("Structuration par le moteur local (attributs protégés exclus du texte évalué)…")
     analysis = quality.prepare_analysis(raw, app.analyzer, role_info, criteria_label, extraction=extraction)
     if analysis.get("error"):
-        return stop("error", analysis["error"])
+        return stop("error", analysis["error"], 2)
     if analysis.get("document_type") != "resume":
-        return stop("rejected", f"Le document ne ressemble pas à un CV (type détecté : {analysis.get('document_type')}).")
-
-    if getattr(app.ai_analyzer, "openai_client", None):
-        say("Extraction IA du profil (champs présents uniquement, vérification contre le texte source)…")
-        profile_result = app.ai_analyzer.extract_candidate_profile(
-            raw, header_context=quality.profile_header_context(extraction)
-        )
-        if profile_result.get("profile"):
+        return stop("rejected", f"Le document ne ressemble pas à un CV (type détecté : {analysis.get('document_type')}).", 2)
+    profile_warning = None
+    if use_ai and getattr(app.ai_analyzer, "openai_client", None):
+        say("Extraction IA du profil, vérifiée contre le texte source…")
+        result = app.ai_analyzer.extract_candidate_profile(raw, header_context=quality.profile_header_context(extraction))
+        if result.get("profile"):
             try:
-                analysis = quality.apply_ai_profile(
-                    analysis, profile_result["profile"], raw,
-                    name_source_text=quality.profile_header_context(extraction),
-                )
-                say(":green[Profil IA vérifié contre le texte extrait.]")
+                analysis = quality.apply_ai_profile(analysis, result["profile"], raw,
+                                                    name_source_text=quality.profile_header_context(extraction))
             except ValueError as exc:
                 profile_warning = f"Profil IA ignoré : {exc}"
         else:
-            profile_warning = profile_result.get("error", "Extraction IA du profil indisponible.")
-        if profile_warning:
-            say(f":orange[{md(profile_warning)} — vérification RH nécessaire.]")
+            profile_warning = result.get("error", "Extraction IA du profil indisponible.")
+
+    say("Contrôle des doublons…")
+    existing = store.find_by_fingerprint(sha)
+    if existing:
+        store.log_event("duplicate_rejected", existing, {"filename": name, "existing_id": existing}, actor())
+        return {**base, "outcome": "duplicate", "candidate_id": existing, "steps": 4,
+                "message": f"Fichier identique au dossier {ref(existing)}."}
+    probable = store.find_by_email(analysis.get("email"))
     meta = analysis["sothema"]
-    backend_label = "Supabase Storage et Postgres" if store.backend_name() == "supabase" else "SQLite"
-    say(f"Enregistrement {backend_label} : fichier original, texte, analyse et entrée d'audit…")
+    return {**base, "outcome": "pending", "steps": 4, "data": data, "raw": raw, "analysis": analysis,
+            "criteria": criteria_label, "probable": probable, "profile_warning": profile_warning,
+            "name": meta.get("name") or "", "confidence": meta.get("confidence")}
+
+
+def commit_file(item, source=""):
+    """Persist a prepared file after RH validation; returns the updated queue item."""
+    analysis = dict(item["analysis"])
+    if source or item.get("source"):
+        analysis["source"] = source or item.get("source")
+    meta = analysis["sothema"]
     try:
-        candidate_id = store.save_candidate(name, data, raw, analysis, full_name=meta["name"],
-                                            score=int(analysis.get("ats_score") or 0), confidence=meta["confidence"],
-                                            target_role=criteria_label, actor=actor())
+        cid = store.save_candidate(item["filename"], item["data"], item["raw"], analysis, full_name=meta["name"],
+                                   score=int(analysis.get("ats_score") or 0), confidence=meta["confidence"],
+                                   target_role=item.get("criteria") or "", actor=actor())
     except store.DuplicateCandidateError as duplicate:
-        return {"outcome": "duplicate", "filename": name, "candidate_id": duplicate.candidate_id,
-                "message": f"Fichier identique au dossier #{duplicate.candidate_id}."}
-    except Exception as exc:
-        return stop("error", f"Écriture {backend_label} impossible, vérifiez la connexion et la configuration : {exc}")
-
-    persisted = store.get_candidate(candidate_id)
-    if not persisted:
-        return stop("error", "Le dossier n'a pas pu être relu après écriture.")
-    probable = store.find_by_email(persisted["email"], exclude_id=candidate_id)
-    say(f":green[Dossier #{candidate_id} enregistré et relu depuis {backend_label}.]")
-    result = {
-        "outcome": "saved", "filename": name, "candidate_id": candidate_id, "probable": probable,
-        "message": "Prêt pour revue", "extraction": extraction.as_dict(),
-        "profile_warning": profile_warning,
-    }
-    return result
+        return {**_strip_payload(item), "outcome": "duplicate", "candidate_id": duplicate.candidate_id,
+                "message": f"Fichier identique au dossier {ref(duplicate.candidate_id)}."}
+    except Exception:
+        return {**_strip_payload(item), "outcome": "error", "steps": 4,
+                "message": "Écriture impossible : vérifiez la connexion au stockage puis réessayez l'import."}
+    return {**_strip_payload(item), "outcome": "saved", "candidate_id": cid}
 
 
-def _import_results():
-    results = st.session_state.import_results
-    with st.container(border=True, key="card-import-queue"):
-        head, clear = st.columns([3, 1], vertical_alignment="center")
-        head.subheader("File de traitement")
-        if results and clear.button("Effacer la liste", type="tertiary", icon=":material/delete_sweep:", key="import_clear"):
-            st.session_state.import_results = []
-            st.rerun()
-        if not results:
-            empty_state("description", "Aucun import dans cette session",
-                        "Chaque fichier passe par Reçu → Extraction → Analyse → Enregistrement → Prêt pour revue.")
+def ingest_file(app, filename, data, role_info, criteria_label, say, source=""):
+    """Prepare and store in one step (explicit HR action, e.g. a CV attached in SothemIA)."""
+    item = prepare_file(app, filename, data, role_info, criteria_label,
+                        bool(getattr(app.ai_analyzer, "openai_client", None)), say)
+    return commit_file(item, source) if item["outcome"] == "pending" else item
+
+
+def _strip_payload(item):
+    return {k: v for k, v in item.items() if k not in ("data", "raw", "analysis")}
+
+
+def _queue_action(index, accept):
+    queue = st.session_state.import_queue
+    item = queue[index]
+    if accept:
+        queue[index] = commit_file(item)
+    else:
+        store.log_event("import_rejected", details={"filename": item["filename"], "sha256": item["sha"]}, actor=actor())
+        queue[index] = {**_strip_payload(item), "outcome": "discarded"}
+
+
+def _import_queue():
+    queue = st.session_state.import_queue
+    pending = sum(1 for q in queue if q["outcome"] == "pending")
+    with st.container(border=True, key="card-queue-flush"):
+        st.html(card_head("File de traitement", f'<span class="so-mono">{plural(len(queue), "fichier")} · {pending} à valider</span>'))
+        if not queue:
+            empty_state("file", "Aucun fichier en cours",
+                        "Chaque CV passe par réception, extraction, structuration et contrôle des doublons, puis attend "
+                        "votre validation avant d'être indexé.")
             st.space("small")
             return
-        for index, item in enumerate(results):
-            with st.container(horizontal=True, vertical_alignment="center", key=f"import_row_{index}"):
-                st.markdown(f":material/description: **{md(item['filename'])}**")
-                if item["outcome"] == "saved":
-                    row = store.get_candidate(item["candidate_id"])
-                    if not row:
-                        st.markdown(":gray-badge[Dossier supprimé depuis]")
-                        continue
-                    analysis = parse_json(row["local_analysis_json"])
-                    st.markdown(":green-badge[:material/check: Prêt pour revue] " + score_badge(row["score"]) + " "
-                                + confidence_badge(row["confidence"])
-                                + (" :orange-badge[:material/warning: Doublon probable]" if item.get("probable") else ""))
-                    extraction = item.get("extraction") or {}
-                    methods = ", ".join(extraction.get("methods") or []) or "standard"
-                    warning_text = "; ".join(extraction.get("warnings") or [])
-                    st.caption(f"#{row['id']} · {md(row['full_name'] or 'Nom non détecté')} · "
-                               f"{plural(len(quality_meta(analysis)['skills']), 'compétence')} repérée(s) · "
-                               f"{extraction.get('page_count', 1)} page(s) · {md(methods)}"
-                               + (f" · {md(warning_text)}" if warning_text else ""))
-                    if item.get("profile_warning"):
-                        st.warning(md(item["profile_warning"]) + " — vérification manuelle du profil requise.",
-                                   icon=":material/person_search:")
-                    if st.button("Ouvrir pour revue", icon=":material/open_in_new:", key=f"import_open_{index}"):
-                        goto("dossier", id=row["id"])
-                elif item["outcome"] == "duplicate":
-                    st.markdown(":orange-badge[:material/content_copy: Doublon exact]")
-                    st.caption(md(item["message"]))
-                    if st.button("Voir l'existant", key=f"import_dup_{index}"):
-                        goto("dossier", id=item["candidate_id"])
-                else:
-                    badge = ":red-badge[:material/block: Refusé]" if item["outcome"] == "rejected" else \
-                        ":red-badge[:material/error: Erreur]"
-                    st.markdown(badge)
-                    st.caption(md(item["message"]) + " · aucun dossier créé")
+        for index, item in enumerate(queue):
+            with st.container(horizontal=True, vertical_alignment="center", key=f"queue-{index}"):
+                steps = "".join(f'<div class="{"on" if i < item.get("steps", 0) else ""}"><i></i><span>{s}</span></div>'
+                                for i, s in enumerate(_STEPS))
+                msg, bad = _queue_message(item)
+                msg_html = f'<div class="msg{" bad" if bad else ""}">{esc(msg)}</div>' if msg else ""
+                st.html(f'<div class="so-q" style="padding:14px 20px"><span class="fi">{icon("file", 18)}</span><div>'
+                        f'<div class="nm">{esc(item["filename"])}<small>{esc(human_size(item.get("size")))}</small></div>'
+                        f'<div class="so-steps">{steps}</div>{msg_html}</div></div>')
+                if item["outcome"] == "pending":
+                    st.button("Rejeter", icon=":material/close:", type="tertiary", key=f"q-rej-{index}",
+                              on_click=_queue_action, args=(index, False))
+                    st.button("Valider", icon=":material/check:", type="primary", key=f"q-ok-{index}",
+                              on_click=_queue_action, args=(index, True))
+                elif item["outcome"] in ("saved", "duplicate"):
+                    if st.button("Ouvrir", icon=":material/open_in_new:", key=f"q-open-{index}"):
+                        goto("cvtheque", id=item["candidate_id"])
+        if not pending:
+            with st.container(horizontal=True, horizontal_alignment="right", key="queue-clear-row"):
+                if st.button("Vider la file", type="tertiary", key="import_clear"):
+                    st.session_state.import_queue = []
+                    st.rerun()
 
 
-# --------------------------------------------------------------------------- dossier
+def _queue_message(item):
+    outcome = item["outcome"]
+    if outcome == "pending":
+        parts = [f"{item['name'] or 'Nom non détecté'} · prêt à valider"]
+        if item.get("confidence") is not None and item["confidence"] < quality.LOW_CONFIDENCE:
+            parts.append(f"extraction à vérifier ({round(item['confidence'] * 100)} %)")
+        if item.get("probable"):
+            parts.append("même e-mail que " + ", ".join(ref(p) for p in item["probable"]))
+        if item.get("profile_warning"):
+            parts.append(item["profile_warning"])
+        return " · ".join(parts), False
+    if outcome == "saved":
+        return f"Validé · indexé sous {ref(item['candidate_id'])}", False
+    if outcome == "discarded":
+        return "Rejeté · aucun dossier créé", False
+    return f"{item.get('message', '')} · aucun dossier créé", outcome != "duplicate"
+
+
+def _import_history():
+    audit = store.list_audit(limit=400)
+    events = [e for e in audit if e["action"] in ("candidate_ingested", "ingestion_failed", "import_rejected")][:12]
+    rows = {r["id"]: r for r in fetch_candidates()}
+    with st.container(border=True, key="card-history-flush"):
+        st.html(card_head("Historique des imports"))
+        if not events:
+            st.html('<div class="so-tfoot">Aucun import enregistré.</div>')
+            return
+        grid = "grid-template-columns: minmax(200px,2.4fr) 1.4fr 1.1fr 1fr .9fr .8fr"
+        lines = [f'<div class="so-thead" style="{grid}"><span>Fichier</span><span>Source</span><span>Importé le</span>'
+                 f'<span>Par</span><span>Dossier</span><span style="text-align:right">Statut</span></div>']
+        for e in events:
+            details = parse_json(e["details"])
+            cid = e["candidate_id"]
+            row = rows.get(cid)
+            if e["action"] == "candidate_ingested":
+                status = tag("Indexé", "sky") if row else tag("Supprimé")
+            else:
+                status = tag("Rejeté" if e["action"] == "import_rejected" else "Refusé")
+            lines.append(
+                f'<div class="so-tr" style="{grid};min-height:48px"><div class="who">{icon("file", 15)}'
+                f'<b style="font-weight:500">{esc(details.get("filename") or (row or {}).get("file") or "—")}</b></div>'
+                f'<span>{esc((row or {}).get("source") or "—")}</span>'
+                f'<span class="so-tnum">{esc(fmt_short(e["created_at"], True))}</span>'
+                f'<span class="so-mono">{esc((e["actor"] or "système").split("@")[0])}</span>'
+                f'<span class="so-mono" style="color:#0284C7">{ref(cid) if cid else "—"}</span>'
+                f'<span class="r">{status}</span></div>')
+        st.html("".join(lines))
+
+
+# --------------------------------------------------------------------------- dossier (full review page)
 
 def page_dossier(app):
     raw_id = st.query_params.get("id", "")
@@ -1083,7 +1334,7 @@ def page_dossier(app):
     if not row:
         page_header("Dossier introuvable", crumbs=["CVthèque", "Dossier"])
         with st.container(border=True, key="card-dossier-missing"):
-            empty_state("person_off", "Ce dossier n'existe pas ou a été supprimé", tone="bad")
+            empty_state("user", "Ce dossier n'existe pas ou a été supprimé")
             with st.container(horizontal_alignment="center"):
                 if st.button("Retour à la CVthèque", key="dossier_back_missing"):
                     goto("cvtheque")
@@ -1101,36 +1352,29 @@ def page_dossier(app):
     title = canonical_name or "Nom non détecté"
 
     actions = header_with_actions(title, f"{row['source_filename']} · {human_size(row['file_size'])} · "
-                                  f"importé le {fmt_dt(row['created_at'])}", crumbs=["CVthèque", f"Dossier #{cid}"])
+                                  f"importé le {fmt_dt(row['created_at'])}", crumbs=["CVthèque", ref(cid)])
     with actions:
         mime = document_extractor.FILE_MIME_TYPES.get(row["file_type"], "application/octet-stream")
         original = store.get_original_file(dict(row))
         st.download_button("CV original", original or b"", row["source_filename"], mime,
                            icon=":material/download:", key="dossier_download", disabled=not original,
                            on_click=lambda: store.log_event("original_downloaded", cid, None, actor()))
-        if st.button("🎙️ Entretien SothemIA", icon=":material/smart_toy:", key=f"prep_interview_{cid}"):
-            st.session_state["_agent_prefill_prompt"] = (
-                f"Prépare un guide d'entretien complet (questions métier, questions comportementales STAR "
-                f"et points d'attention) pour le candidat #{cid} : {title} ({row['target_role'] or 'Poste non spécifié'})."
-            )
-            goto("assistant")
+        if st.button("Entretien", icon=":material/record_voice_over:", key=f"prep_interview_{cid}"):
+            ask_sothemia(f"Prépare un guide d'entretien structuré pour le candidat #{cid} "
+                         f"({row['target_role'] or 'poste non spécifié'}), avec séquences, signaux attendus et "
+                         "questions numérotées.")
         if st.button("Retour", icon=":material/arrow_back:", key="dossier_back"):
-            goto("cvtheque")
+            goto("cvtheque", id=cid)
 
     st.markdown(" ".join([
         score_badge(score), confidence_badge(confidence), review_badge(row["review"], store.REVIEW_LABELS),
-        f":green-badge[:material/verified: Analyse validée par {md(row['reviewed_by'])}]" if row["reviewed_by"]
-        else ":orange-badge[:material/pending: Analyse à valider]",
-        ":violet-badge[:material/auto_awesome: Recommandation · à valider par RH]",
+        f":blue-badge[:material/verified: Analyse validée par {md(row['reviewed_by'])}]" if row["reviewed_by"]
+        else ":gray-badge[:material/pending: Analyse à valider]",
     ]))
-
     redactions = meta.get("protected_redactions") or {}
-    note = ("Le score résume la complétude et la structure du CV selon le moteur local. Il ne déclenche aucun rejet "
-            "ni aucune invitation : la décision appartient au recruteur.")
     if redactions:
         cats = ", ".join(quality.PROTECTED_LABELS.get(k, k) for k in redactions)
-        note += f" {plural(sum(redactions.values()), 'mention')} ({cats}) exclue(s) du texte évalué."
-    st.info(note, title="Score indicatif — décision humaine requise", icon=":material/balance:")
+        st.caption(f"{plural(sum(redactions.values()), 'mention')} ({cats}) exclue(s) du texte évalué.")
     extraction = meta.get("extraction") or {}
     if extraction:
         methods = ", ".join(extraction.get("methods") or []) or "standard"
@@ -1143,16 +1387,15 @@ def page_dossier(app):
                  title=f"Extraction à faible confiance ({round(confidence * 100)} %)", icon=":material/report:")
     probable = store.find_by_email(row["email"], exclude_id=cid)
     if probable:
-        st.warning(f"Même adresse e-mail que {', '.join(f'#{p}' for p in probable)}. Vérifiez s'il s'agit de la même "
+        st.warning(f"Même adresse e-mail que {', '.join(ref(p) for p in probable)}. Vérifiez s'il s'agit de la même "
                    "personne avant toute décision.", title="Doublon probable", icon=":material/content_copy:")
 
-    left, right = st.columns([5, 7])
+    left, right = st.columns([5, 7], gap="medium")
     with left:
         _dossier_identity(row, analysis, meta)
         _dossier_sections(analysis, meta)
         with st.container(border=True, key="card-dossier-source"):
-            st.subheader("Texte source")
-            st.caption("Texte extrait du document original ; les numéros de ligne correspondent aux citations.")
+            st.html(card_head("Texte source"))
             st.code(raw_text or "Aucun texte.", language=None, line_numbers=True, wrap_lines=True, height=420)
     with right:
         _dossier_score(analysis, score, meta)
@@ -1161,11 +1404,12 @@ def page_dossier(app):
         _dossier_criteria(app, row, raw_text, meta)
         _dossier_ai(app, row, raw_text, analysis)
         _dossier_audit(cid)
-        with st.container(border=True, key="card-dossier-danger"):
-            with st.container(horizontal=True, vertical_alignment="center"):
-                st.caption("Supprime la fiche, le CV original et les analyses (tracé dans l'audit).")
-                if st.button("Supprimer le dossier", icon=":material/delete:", key="dossier_delete"):
-                    confirm_delete([cid])
+        if is_manager():
+            with st.container(border=True, key="card-dossier-danger"):
+                with st.container(horizontal=True, vertical_alignment="center"):
+                    st.caption("Supprime la fiche, le CV original et les analyses (tracé dans l'audit).")
+                    if st.button("Supprimer le dossier", icon=":material/delete:", key="dossier_delete"):
+                        confirm_delete([cid])
 
 
 def _dossier_identity(row, analysis, meta):
@@ -1173,12 +1417,12 @@ def _dossier_identity(row, analysis, meta):
     profile = analysis.get("ai_profile") or {}
     canonical_name = profile.get("name") or row["full_name"] or analysis.get("name") or ""
     with st.container(border=True, key="card-dossier-identity"):
-        st.subheader("Informations extraites")
+        st.html(card_head("Informations extraites"))
 
-        def item(label, value, conf_key=None):
+        def item(name, value, conf_key=None):
             dot = field_dot(fields.get(conf_key, 1.0 if value else 0.0)) if conf_key else ""
             shown = esc(value) if value else '<span class="missing">Non détecté</span>'
-            return f"<dt>{dot}{esc(label)}</dt><dd>{shown}</dd>"
+            return f"<dt>{dot}{esc(name)}</dt><dd>{shown}</dd>"
 
         st.html('<dl class="so-kv">' + "".join([
             item("Nom", canonical_name, "name"),
@@ -1186,49 +1430,38 @@ def _dossier_identity(row, analysis, meta):
             item("Téléphone", row["phone"] or profile.get("phone") or analysis.get("phone"), "phone"),
             item("Localisation", profile.get("location")),
             item("Fonction / titre", profile.get("headline") or row["target_role"]),
+            item("Source", analysis.get("source")),
             item("LinkedIn", analysis.get("linkedin") or profile.get("linkedin")),
-            item("GitHub", analysis.get("github") or profile.get("github")),
             item("Critères de poste", row["target_role"] or "Analyse générale"),
         ]) + "</dl>")
         st.caption("Confiance par champ : " + " · ".join(
             f"{quality.FIELD_LABELS[k]} {round(v * 100)} %" for k, v in fields.items()))
-        reasons = meta.get("confidence_reasons") or []
-        if reasons:
-            st.caption("À vérifier : " + " · ".join(md(reason) for reason in reasons))
 
 
 def _dossier_sections(analysis, meta):
     with st.container(border=True, key="card-dossier-skills"):
-        st.subheader("Compétences repérées")
+        st.html(card_head("Compétences repérées"))
         skills = meta.get("skills") or []
         st.markdown(" ".join(f":gray-badge[{md(s)}]" for s in skills) if skills else "_Aucune compétence détectée._")
-    for key, label in (("experience", "Expérience"), ("education", "Formation"), ("projects", "Projets")):
+    for key, name in (("experience", "Expérience"), ("education", "Formation"), ("projects", "Projets")):
         entries = analysis.get(key) or []
         if key == "projects" and not entries:
             continue
         with st.container(border=True, key=f"card-dossier-{key}"):
-            st.subheader(label)
+            st.html(card_head(name))
             if not entries:
                 st.caption("Aucune section détectée.")
             for entry in entries[:6]:
                 text = re.sub(r"\s+", " ", str(entry)).strip()
                 st.markdown("- " + md(text[:400] + ("…" if len(text) > 400 else "")))
-    if analysis.get("summary"):
-        with st.container(border=True, key="card-dossier-summary"):
-            st.subheader("Résumé extrait")
-            st.markdown(md(analysis["summary"][:1200]))
 
 
 def _dossier_score(analysis, score, meta):
     with st.container(border=True, key="card-dossier-score"):
-        top, criteria = st.columns([1, 2], vertical_alignment="center")
-        top.metric("Score indicatif", f"{score}/100" if score is not None else "—")
-        label = (meta.get("criteria") or {}).get("label")
-        criteria.caption(f"Moteur : {meta.get('engine', 'ResumeAnalyzer (local)')} · critères : "
-                         f"{md(label) if label else 'aucun (analyse générale)'}")
-        if not label:
-            criteria.caption("Sans critères de poste, la composante « compétences requises » (30 %) vaut 0. "
-                             "Comparez à un poste ci-dessous pour l'évaluer.")
+        st.html(card_head("Score indicatif", f'<b class="so-tnum" style="color:#0F294A">{esc(score if score is not None else "—")}</b>/100'))
+        criteria = (meta.get("criteria") or {}).get("label")
+        st.caption(f"Moteur : {meta.get('engine', 'ResumeAnalyzer (local)')} · critères : "
+                   f"{md(criteria) if criteria else 'aucun (analyse générale)'}")
         sections = analysis.get("section_scores") or {}
         for key, name, weight in SECTION_WEIGHTS:
             value = max(0, min(100, int(sections.get(key) or 0)))
@@ -1238,7 +1471,7 @@ def _dossier_score(analysis, score, meta):
 def _dossier_review(row):
     cid = row["id"]
     with st.container(border=True, key="card-dossier-review"):
-        st.subheader("Revue RH")
+        st.html(card_head("Revue RH"))
         with st.container(horizontal=True, vertical_alignment="bottom"):
             keys = list(store.REVIEW_LABELS)
             status = st.selectbox("Statut RH", keys, index=keys.index(row["review"]) if row["review"] in keys else 0,
@@ -1261,24 +1494,18 @@ def _dossier_review(row):
                 store.save_notes(cid, notes, actor())
                 st.toast("Note enregistrée", icon=":material/check:")
                 st.rerun()
-        suggestions = [s for s in analysis_suggestions(row) if s]
+        suggestions = [s for s in parse_json(row["local_analysis_json"]).get("suggestions") or [] if s]
         if suggestions:
             st.markdown("**Points à examiner (moteur local)**")
             st.markdown("\n".join(f"- {md(s)}" for s in suggestions[:12]))
 
 
-def analysis_suggestions(row):
-    return parse_json(row["local_analysis_json"]).get("suggestions") or []
-
-
 def _dossier_evidence(raw_text, analysis):
     with st.container(border=True, key="card-dossier-evidence"):
-        st.subheader("Éléments probants")
-        st.caption("Chaque élément extrait est relié à sa citation exacte dans le CV (numéro de ligne du texte source).")
+        st.html(card_head("Éléments probants"))
         rows = quality.build_evidence(raw_text, analysis)
         if rows:
-            st.dataframe(pd.DataFrame(rows), hide_index=True, alt="Éléments probants extraits du CV",
-                         height=min(420, 38 + 35 * len(rows)))
+            st.dataframe(pd.DataFrame(rows), hide_index=True, height=min(420, 38 + 35 * len(rows)))
         else:
             st.caption("Aucun élément extrait à citer.")
 
@@ -1286,26 +1513,29 @@ def _dossier_evidence(raw_text, analysis):
 def _dossier_criteria(app, row, raw_text, meta):
     cid = row["id"]
     with st.container(border=True, key="card-dossier-criteria"):
-        st.subheader("Comparer à des critères de poste")
+        st.html(card_head("Comparer à des critères de poste"))
         option = st.selectbox("Critères", role_options(app.job_roles)[1:], key=f"dossier_role_{cid}", index=None,
                               placeholder="Choisir un poste de référence…")
         if not option:
-            st.caption("Les critères proviennent de config/job_roles.py (compétences requises par poste).")
             return
-        role_info, label = role_from_option(app.job_roles, option)
+        role_info, criteria = role_from_option(app.job_roles, option)
         scoring_text, _ = quality.redact_protected(raw_text)
         match = app.analyzer.calculate_keyword_match(scoring_text, role_info.get("required_skills") or [])
         st.markdown(f"**{round(match['score'])} %** des compétences requises retrouvées dans le CV")
-        st.dataframe(pd.DataFrame(quality.keyword_evidence(raw_text, match, parse_json(store.get_candidate(cid)["local_analysis_json"]))), hide_index=True,
-                     alt=f"Correspondance avec {label}")
+        st.dataframe(pd.DataFrame(quality.keyword_evidence(raw_text, match, parse_json(row["local_analysis_json"]))),
+                     hide_index=True)
         if st.button("Recalculer le score avec ces critères", key="dossier_rerun",
                      help="Relance le moteur local avec ces compétences requises ; la validation RH est réinitialisée."):
-            analysis = quality.prepare_analysis(raw_text, app.analyzer, role_info, label)
+            analysis = quality.prepare_analysis(raw_text, app.analyzer, role_info, criteria)
             if analysis.get("error") or "sothema" not in analysis:
                 st.error(analysis.get("error") or "Analyse impossible.")
             else:
+                previous = parse_json(row["local_analysis_json"])
+                for keep in ("source", "ai_profile"):
+                    if previous.get(keep):
+                        analysis[keep] = previous[keep]
                 store.update_local_analysis(cid, analysis, score=int(analysis.get("ats_score") or 0),
-                                            confidence=analysis["sothema"]["confidence"], target_role=label,
+                                            confidence=analysis["sothema"]["confidence"], target_role=criteria,
                                             actor=actor())
                 st.toast("Score recalculé avec les critères du poste", icon=":material/refresh:")
                 st.rerun()
@@ -1316,56 +1546,48 @@ def _dossier_ai(app, row, raw_text, analysis):
     stored = parse_json(row["ai_analysis_json"])
     configured = bool(getattr(app.ai_analyzer, "openai_client", None))
     with st.container(border=True, key="card-dossier-ai"):
-        st.subheader("Profil IA et analyse facultative")
+        st.html(card_head("Profil IA et analyse facultative"))
         if not configured:
-            st.warning("Ajoutez OPENAI_API_KEY dans utils/.env pour activer l'extraction du profil. L'analyse locale reste la "
-                       "référence.", title="Clé API OpenAI manquante", icon=":material/key:")
+            st.caption("Aucune clé OpenAI n'est configurée sur ce serveur : l'analyse locale reste la référence.")
         else:
-            st.caption("L'extraction du profil lit le CV original pour corriger le nom et les informations présentes. "
-                       "Les valeurs sont vérifiées contre le texte et restent à valider par RH.")
             if st.button("Réextraire le profil avec l'IA", icon=":material/person_search:", type="primary",
-                         key="dossier_profile_reextract", help="Corrige le nom et les champs du profil sans modifier le score ni la confiance."):
+                         key="dossier_profile_reextract", help="Corrige le nom et les champs du profil sans modifier le score."):
                 original = store.get_original_file(dict(row))
                 if not original:
-                    st.error("Le CV original est indisponible : le profil n'a pas été modifié.", title="Réextraction impossible")
+                    st.error("Le CV original est indisponible : le profil n'a pas été modifié.")
                 else:
                     with st.spinner("Lecture du CV et extraction du profil…"):
                         try:
                             extraction = document_extractor.extract_document(row["source_filename"], original)
                             profile_text = extraction.display_text or extraction.normalized_text or raw_text
                             result = app.ai_analyzer.extract_candidate_profile(
-                                profile_text, header_context=quality.profile_header_context(extraction)
-                            )
+                                profile_text, header_context=quality.profile_header_context(extraction))
                             if result.get("profile"):
-                                updated = quality.apply_ai_profile(
-                                    analysis, result["profile"], profile_text,
-                                    name_source_text=quality.profile_header_context(extraction),
-                                )
+                                updated = quality.apply_ai_profile(analysis, result["profile"], profile_text,
+                                                                   name_source_text=quality.profile_header_context(extraction))
                                 verified = updated.get("ai_profile") or {}
-                                canonical_name = verified.get("name") or row["full_name"] or updated.get("name") or ""
-                                canonical_email = verified.get("email") or row["email"] or updated.get("email") or ""
-                                canonical_phone = verified.get("phone") or row["phone"] or updated.get("phone") or ""
-                                store.update_profile(cid, updated, full_name=canonical_name, email=canonical_email,
-                                                     phone=canonical_phone, summary=updated.get("summary", ""), actor=actor())
-                                st.toast("Profil réextrait et enregistré — score et confiance inchangés", icon=":material/check:")
+                                store.update_profile(
+                                    cid, updated, full_name=verified.get("name") or row["full_name"] or updated.get("name") or "",
+                                    email=verified.get("email") or row["email"] or updated.get("email") or "",
+                                    phone=verified.get("phone") or row["phone"] or updated.get("phone") or "",
+                                    summary=updated.get("summary", ""), actor=actor())
+                                st.toast("Profil réextrait et enregistré — score inchangé", icon=":material/check:")
                                 st.rerun()
                             else:
-                                st.error(result.get("error", "Aucun profil vérifiable n'a été retourné."),
-                                         title="Profil IA indisponible")
-                        except (ValueError, OSError, RuntimeError) as exc:
-                            st.error(f"Profil IA non enregistré : {exc}", title="Réextraction impossible")
+                                st.error(result.get("error", "Aucun profil vérifiable n'a été retourné."))
+                        except (ValueError, OSError, RuntimeError):
+                            st.error("Profil IA non enregistré : la réextraction a échoué.")
             if st.button("Lancer l'analyse IA", icon=":material/auto_awesome:", key="dossier_ai_run"):
                 with st.spinner("Analyse IA en cours…"):
-                    label = row["target_role"] or None
                     result = app.ai_analyzer.analyze_resume_with_openai(quality.pseudonymize(raw_text, analysis),
-                                                                        job_role=label)
+                                                                        job_role=row["target_role"] or None)
                 if result.get("error"):
                     st.error(result["error"], title="Analyse IA impossible")
                 else:
                     store.save_ai_result(cid, f"OpenAI · {app.ai_analyzer.openai_model}", result, actor())
                     st.rerun()
         if stored.get("analysis"):
-            st.markdown(f":violet-badge[:material/auto_awesome: {md(stored.get('provider', 'IA'))} · à valider par RH] "
+            st.markdown(f":blue-badge[:material/auto_awesome: {md(stored.get('provider', 'IA'))} · à valider par RH] "
                         f"{score_badge(stored.get('resume_score'))}")
             with st.expander("Rapport IA", expanded=False):
                 st.markdown(stored["analysis"])
@@ -1373,7 +1595,7 @@ def _dossier_ai(app, row, raw_text, analysis):
 
 def _dossier_audit(cid):
     with st.container(border=True, key="card-dossier-audit"):
-        st.subheader("Historique du dossier")
+        st.html(card_head("Historique du dossier"))
         entries = store.list_audit(limit=50, candidate_id=cid)
         if not entries:
             st.caption("Aucun événement.")
@@ -1381,30 +1603,233 @@ def _dossier_audit(cid):
         st.dataframe(pd.DataFrame([{
             "Date": to_local(e["created_at"]), "Utilisateur": e["actor"] or "système",
             "Action": AUDIT_LABELS.get(e["action"], e["action"]), "Détails": details_text(e["details"]),
-        } for e in entries]), hide_index=True, alt="Historique d'audit du dossier",
+        } for e in entries]), hide_index=True,
             column_config={"Date": st.column_config.DatetimeColumn(format="DD/MM/YYYY HH:mm")})
 
 
 # --------------------------------------------------------------------------- settings
 
+_SETTINGS = [
+    ("profil", "Profil", "Compte et préférences", "user", False),
+    ("assistant", "Assistant SothemIA", "Comportement des analyses", "bot", False),
+    ("donnees", "Base de données", "Stockage et exports", "database", True),
+    ("utilisateurs", "Utilisateurs et rôles", "Accès à l'espace RH", "users", False),
+    ("confidentialite", "Confidentialité", "Données, conformité et audit", "shield", False),
+]
+
+
+def _set_section(key):
+    st.session_state["settings_section"] = key
+
+
 def page_settings(app):
-    page_header("Paramètres", "Journal d'audit, données locales, comptes et cadre éthique.")
-    st.session_state.setdefault("settings_section", "Journal d'audit")
-    section = st.segmented_control("Section", ["Journal d'audit", "Données locales", "Comptes", "IA & éthique"],
-                                   key="settings_section", label_visibility="collapsed", required=True)
-    if section == "Journal d'audit":
-        _settings_audit()
-    elif section == "Données locales":
-        _settings_data()
-    elif section == "Comptes":
-        _settings_accounts()
-    else:
-        _settings_ethics(app)
+    st.html('<div class="so-header" style="margin-bottom:20px"><h1 class="so-title">Paramètres</h1></div>')
+    sections = [s for s in _SETTINGS if not s[4] or is_manager()]
+    keys = [s[0] for s in sections]
+    if st.session_state.get("settings_section") not in keys:
+        st.session_state["settings_section"] = "profil"
+    current = st.session_state["settings_section"]
+    nav, body = st.columns([1, 3.4], gap="large")
+    with nav:
+        for key, title, sub, ico, _ in sections:
+            on = key == current
+            with st.container(key=f"click-set-{key}"):
+                st.html(f'<div class="so-setnav{" on" if on else ""}">{icon(ico, 18)}<div><b>{esc(title)}</b>'
+                        f'<span>{esc(sub)}</span></div></div>')
+                st.button(title, key=f"set-btn-{key}", on_click=_set_section, args=(key,))
+        st.html(f"<style>.st-key-click-set-{current}{{background:#fff;border-color:#E3E8EF !important}}</style>")
+    with body:
+        title, ico = next((s[1], s[3]) for s in sections if s[0] == current)
+        st.html(f'<div class="so-sec-title">{icon(ico, 18)} {esc(title)}</div>')
+        {"profil": _settings_profile, "assistant": lambda: _settings_assistant(app), "donnees": _settings_data,
+         "utilisateurs": _settings_accounts, "confidentialite": lambda: _settings_privacy(app)}[current]()
+
+
+def _setting_row(title, body, locked=False):
+    lock = f'<span class="so-lock">{icon("lock", 13)} Imposé</span>' if locked else ""
+    return f'<div class="so-setrow" style="padding:14px 0;border-bottom:1px solid #E3E8EF"><div><b>{esc(title)}</b>' \
+           f'<span>{esc(body)}</span></div>{lock}</div>'
+
+
+def _settings_profile():
+    email = actor()
+    with st.container(border=True, key="card-set-profile"):
+        st.html(f'<div class="so-menu-id" style="border:0">{avatar(initials(email.split("@")[0], "RH"), "lg")}<div>'
+                f'<b style="font-size:15px">{esc(email)}</b><span class="r">{esc(ROLES.get(current_role(), current_role()))}</span></div></div>'
+                + _setting_row("Déconnexion automatique", f"Après {SESSION_IDLE_MINUTES} minutes d'inactivité.", True)
+                + _setting_row("Langue de l'interface", "Français.", True))
+    with st.container(border=True, key="card-set-password"):
+        st.html(card_head("Changer mon mot de passe"))
+        with st.form("so_change_pw", border=False, clear_on_submit=True):
+            current = st.text_input("Mot de passe actuel", type="password")
+            new = st.text_input("Nouveau mot de passe (12 caractères, une majuscule, un chiffre)", type="password")
+            confirm = st.text_input("Confirmer le nouveau mot de passe", type="password")
+            submitted = st.form_submit_button("Mettre à jour", type="primary")
+        if submitted:
+            problem = password_problem(new, confirm)
+            if problem:
+                st.error(problem)
+            elif update_admin_password(email, current, new):
+                store.log_event("password_changed", actor=email)
+                st.success("Mot de passe mis à jour.")
+            else:
+                st.error("Mot de passe actuel incorrect.")
+
+
+def _settings_assistant(app):
+    from utils.hr_agent import SothemaHRAgent
+    agent = SothemaHRAgent()
+    with st.container(border=True, key="card-set-assistant"):
+        state = f"Groq · {agent.model}" if agent.is_configured else "Non configuré : définissez GROQ_API_KEY côté serveur."
+        st.html(_setting_row("Modèle de SothemIA", state)
+                + _setting_row("Validation humaine obligatoire", "Aucune décision automatique : chaque analyse est relue par RH.", True)
+                + _setting_row("Données transmises au modèle", "Identifiants, coordonnées et notes RH ne sont jamais envoyés.", True)
+                + _setting_row("Exclusion des critères protégés", "Âge, genre, nationalité, situation familiale et photo ignorés.", True))
+    with st.container(border=True, key="card-set-providers"):
+        st.html(card_head("Fournisseurs IA facultatifs"))
+        st.dataframe(pd.DataFrame([{"Fournisseur": name, "Statut": "Clé configurée" if ok else "Clé manquante",
+                                    "Modèle": model or "—"} for name, ok, model in ai_providers(app)]), hide_index=True)
+        st.caption("Les clés sont lues depuis l'environnement du serveur ou les secrets Streamlit ; elles ne sont jamais "
+                   "affichées ni stockées en base.")
+
+
+def _settings_data():
+    if not is_manager():
+        st.info("Réservé aux administrateurs RH.")
+        return
+    stats = store.storage_stats()
+    health = store.backend_health()
+    rows = fetch_candidates()
+    st.html('<div class="so-kpis">' + "".join(
+        f'<div class="so-kpi"><span class="t">{esc(t)}</span><div class="v">{esc(v)}</div></div>' for t, v in (
+            ("Dossiers", len(rows)), ("Entrées d'audit", store.audit_count()),
+            ("Base de données", "Supabase" if stats.get("backend") == "supabase" else human_size(stats["db_bytes"])),
+            ("CV originaux", human_size(stats["original_bytes"])))) + "</div>")
+    with st.container(border=True, key="card-set-data"):
+        if not health.get("ok"):
+            st.error("Le stockage est inaccessible. Vérifiez la configuration du serveur.", title="État du stockage")
+        else:
+            backend = health.get("backend", "SQLite local")
+            st.html(_setting_row("Stockage", f"{backend} · opérationnel")
+                    + _setting_row("CV originaux", "Bucket privé Supabase Storage" if stats.get("backend") == "supabase"
+                                   else "Conservés dans la base locale"))
+        with st.container(horizontal=True):
+            st.download_button("Exporter les dossiers (CSV)", csv_bytes(export_frame(rows)), "cvtheque_sothema.csv",
+                               "text/csv", icon=":material/download:", disabled=not rows, key="data_csv",
+                               on_click=_log_export, args=("export_csv", len(rows)))
+            st.download_button("Exporter les dossiers (Excel)", _excel_bytes(rows) if rows else b"", "cvtheque_sothema.xlsx",
+                               "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                               icon=":material/table_view:", disabled=not rows, key="data_xlsx",
+                               on_click=_log_export, args=("export_excel", len(rows)))
+            if stats.get("backend") != "supabase" and st.button("Préparer une sauvegarde", icon=":material/backup:",
+                                                                key="data_backup_prepare"):
+                st.session_state["so_backup"] = store.backup_bytes()
+        if stats.get("backend") != "supabase" and st.session_state.get("so_backup"):
+            st.download_button("Télécharger la sauvegarde", st.session_state["so_backup"],
+                               f"sothema_backup_{datetime.now():%Y%m%d_%H%M}.db", "application/octet-stream",
+                               icon=":material/download:", type="primary", key="data_backup_dl", on_click=_backup_downloaded)
+        st.caption("Les exports contiennent des données personnelles : stockez-les sur un emplacement sécurisé.")
+    with st.container(border=True, key="card-set-engines"):
+        st.html(card_head("Moteurs d'extraction"))
+        capabilities = document_extractor.runtime_capabilities()
+        st.html("".join(_setting_row(name, "Disponible" if capabilities[key] else "Non installé : revue manuelle")
+                        for key, name in (("pdftotext", "Texte PDF"), ("poppler", "Rendu des pages (Poppler)"),
+                                          ("tesseract", "OCR (Tesseract)"))))
+    with st.container(border=True, key="card-set-purge"):
+        st.html(card_head("Purge de la CVthèque"))
+        st.caption("Supprime tous les dossiers et CV ; les comptes RH sont conservés.")
+        if st.button("Purger tous les dossiers", icon=":material/delete_forever:", key="purge_cvtheque_btn"):
+            confirm_purge_all()
+
+
+def _backup_downloaded():
+    st.session_state.pop("so_backup", None)
+    store.log_event("backup_downloaded", actor=actor())
+
+
+@st.dialog("Inviter un utilisateur")
+def _invite_dialog():
+    with st.form("so_invite", border=False):
+        email = st.text_input("E-mail professionnel")
+        role = st.selectbox("Rôle", list(ROLES), format_func=ROLES.get, index=list(ROLES).index("recruteur"))
+        password = st.text_input("Mot de passe provisoire (12 caractères, une majuscule, un chiffre)", type="password")
+        confirm = st.text_input("Confirmer", type="password")
+        submitted = st.form_submit_button("Créer l'accès", type="primary")
+    if submitted:
+        email = email.strip().lower()
+        problem = password_problem(password, confirm)
+        if not valid_email(email):
+            st.error("Adresse e-mail invalide.")
+        elif problem:
+            st.error(problem)
+        elif add_admin(email, password, role=role):
+            store.log_event("admin_created", details={"email": email, "role": role}, actor=actor())
+            st.session_state["so_flash"] = f"Accès créé pour {email}. Transmettez le mot de passe provisoire par un canal sûr."
+            st.rerun()
+        else:
+            st.error("Ce compte existe déjà.")
+
+
+def _settings_accounts():
+    accounts = [a if isinstance(a, dict) else {"email": a[0], "created_at": a[1], "role": "admin"} for a in list_admins()]
+    head, invite = st.columns([4, 1], vertical_alignment="center")
+    head.html(label(plural(len(accounts), "compte")))
+    if is_manager() and invite.button("Inviter", icon=":material/person_add:", type="primary", key="acc_invite"):
+        _invite_dialog()
+    grid = "grid-template-columns: minmax(220px,2.2fr) 1.3fr 1.2fr .8fr"
+    lines = [f'<div class="so-thead" style="{grid}"><span>Utilisateur</span><span>Rôle</span><span>Créé le</span>'
+             f'<span style="text-align:right">Statut</span></div>']
+    for a in accounts:
+        lines.append(f'<div class="so-tr" style="{grid}"><div class="who">{avatar(initials(a["email"].split("@")[0]), "sm")}'
+                     f'<div><b>{esc(a["email"].split("@")[0])}</b><span class="so-mono">{esc(a["email"])}</span></div></div>'
+                     f'<span>{esc(ROLES.get(a.get("role"), a.get("role") or "—"))}</span>'
+                     f'<span class="so-tnum">{esc(fmt_short(a.get("created_at")) if a.get("created_at") else "—")}</span>'
+                     f'<span class="r">{tag("Actif", "sky")}{" " + tag("Vous") if a["email"] == actor() else ""}</span></div>')
+    with st.container(border=True, key="card-accounts-flush"):
+        st.html("".join(lines))
+    if not is_manager():
+        st.caption("Seul un administrateur RH peut inviter, modifier ou retirer des accès.")
+        return
+    others = [a["email"] for a in accounts if a["email"] != actor()]
+    if not others:
+        return
+    with st.container(border=True, key="card-accounts-manage"):
+        st.html(card_head("Gérer un accès"))
+        with st.container(horizontal=True, vertical_alignment="bottom"):
+            target = st.selectbox("Compte", others, key="acc_target", width=280)
+            current = next((a.get("role") for a in accounts if a["email"] == target), "recruteur")
+            role = st.selectbox("Rôle", list(ROLES), format_func=ROLES.get, key=f"acc_role_{target}",
+                                index=list(ROLES).index(current) if current in ROLES else 1, width=200)
+            if st.button("Appliquer", key="acc_apply", disabled=role == current):
+                if set_admin_role(target, role, actor()):
+                    st.session_state["so_flash"] = f"Rôle de {target} : {ROLES[role]}."
+                    st.rerun()
+                st.error("Modification refusée : il doit rester au moins un administrateur RH.")
+            if st.button("Retirer l'accès", icon=":material/person_remove:", key="acc_delete"):
+                if delete_admin(target, actor()):
+                    st.session_state["so_flash"] = f"Accès retiré pour {target}."
+                    st.rerun()
+                st.error("Suppression refusée : il doit rester au moins un administrateur RH.")
+
+
+def _settings_privacy(app):
+    with st.container(border=True, key="card-set-privacy"):
+        st.html(_setting_row("Validation humaine", "Aucun rejet ni aucune invitation automatique ; chaque analyse est validée par RH.", True)
+                + _setting_row("Exclusion des critères protégés", "Âge, genre, nationalité, situation familiale et photo retirés du texte évalué et ignorés dans la recherche.", True)
+                + _setting_row("Traçabilité", "Chaque élément extrait est relié à sa citation dans le CV ; chaque action est journalisée.", True)
+                + _setting_row("Traitement des CV", "Extraction et score calculés sur le serveur de l'application ; l'IA externe ne reçoit qu'un texte pseudonymisé.", True))
+    with st.container(border=True, key="card-set-weights"):
+        st.html(card_head("Pondération du score indicatif"))
+        st.dataframe(pd.DataFrame([{"Composante": name, "Poids": f"{weight} %"} for _, name, weight in SECTION_WEIGHTS]),
+                     hide_index=True)
+        st.caption("Le score mesure la structure et la complétude du CV, pas la valeur d'une personne.")
+    _settings_audit()
 
 
 def _settings_audit():
     entries = store.list_audit(limit=5000)
-    with st.container(border=True, key="card-settings-audit"):
+    with st.container(border=True, key="card-set-audit"):
+        st.html(card_head("Journal d'audit"))
         with st.container(horizontal=True, vertical_alignment="bottom"):
             query = st.text_input("Filtrer", key="audit_q", placeholder="Utilisateur, fichier, détail…", width=300)
             kinds = st.multiselect("Actions", sorted({e["action"] for e in entries}), key="audit_kinds",
@@ -1412,7 +1837,7 @@ def _settings_audit():
         frame = pd.DataFrame([{
             "Date": to_local(e["created_at"]), "Utilisateur": e["actor"] or "système",
             "Action": AUDIT_LABELS.get(e["action"], e["action"]),
-            "Dossier": f"#{e['candidate_id']}" if e["candidate_id"] else "—", "Détails": details_text(e["details"]),
+            "Dossier": ref(e["candidate_id"]) if e["candidate_id"] else "—", "Détails": details_text(e["details"]),
             "_action": e["action"],
         } for e in entries])
         if not frame.empty:
@@ -1423,165 +1848,13 @@ def _settings_audit():
                 frame = frame[blob.str.contains(query, case=False, regex=False)]
         frame = frame.drop(columns=["_action"], errors="ignore")
         with st.container(horizontal=True, vertical_alignment="center"):
-            st.caption(f"{plural(len(frame), 'entrée')} · journal en ajout seul (append-only)")
-            st.download_button("Exporter", csv_bytes(frame), "journal_audit_sothema.csv", "text/csv",
-                               icon=":material/download:", disabled=frame.empty, key="audit_export",
-                               on_click=_log_export, args=("audit_exported", len(frame)))
+            st.caption(f"{plural(len(frame), 'entrée')} · journal en ajout seul")
+            if is_manager():
+                st.download_button("Exporter", csv_bytes(frame), "journal_audit_sothema.csv", "text/csv",
+                                   icon=":material/download:", disabled=frame.empty, key="audit_export",
+                                   on_click=_log_export, args=("audit_exported", len(frame)))
         if frame.empty:
-            empty_state("history", "Aucune entrée", "Les connexions, imports, revues et exports apparaissent ici.")
-            st.space("small")
+            empty_state("file", "Aucune entrée", "Les connexions, imports, revues et exports apparaissent ici.")
         else:
-            st.dataframe(frame, hide_index=True, alt="Journal d'audit", height=520,
+            st.dataframe(frame, hide_index=True, height=420,
                          column_config={"Date": st.column_config.DatetimeColumn(format="DD/MM/YYYY HH:mm:ss")})
-
-
-def _settings_data():
-    stats = store.storage_stats()
-    health = store.backend_health()
-    rows = fetch_candidates()
-    c1, c2, c3, c4 = st.columns(4)
-    c1.metric("Dossiers", len(rows), border=True)
-    c2.metric("Entrées d'audit", store.audit_count(), border=True)
-    c3.metric("Base de données", "Supabase" if stats.get("backend") == "supabase" else human_size(stats["db_bytes"]), border=True)
-    c4.metric("CV originaux stockés", human_size(stats["original_bytes"]), border=True)
-    with st.container(border=True, key="card-settings-data"):
-        if not health.get("ok"):
-            st.error(f"Backend inaccessible : {health.get('error', 'erreur inconnue')}", title="État du stockage")
-        else:
-            backend_label = health.get("backend", "SQLite local")
-            if health.get("project_ref"):
-                backend_label += f" · projet {health['project_ref']}"
-            st.success(f"Backend opérationnel : {backend_label}", icon=":material/cloud_done:")
-        if stats.get("backend") == "supabase":
-            st.html(f'<div class="so-mono">Supabase Postgres · private Storage bucket: {esc(stats.get("bucket", "candidate-cvs"))}</div>')
-            st.caption("Dossiers, comptes RH et audit sont stockés dans Supabase Postgres ; les CV originaux sont dans le bucket privé. "
-                       "Aucune donnée de démonstration n'est créée.")
-        else:
-            st.html(f'<div class="so-mono">sqlite:///{esc(stats["db_path"])}</div>')
-            st.caption("Base unique locale : CV originaux, texte extrait, analyses et audit. Aucune donnée de démonstration n'est créée.")
-        with st.container(horizontal=True):
-            st.download_button("Exporter les dossiers (CSV)", csv_bytes(export_frame(rows)), "cvtheque_sothema.csv",
-                               "text/csv", icon=":material/download:", disabled=not rows, key="data_csv",
-                               on_click=_log_export, args=("export_csv", len(rows)))
-            st.download_button("Exporter les dossiers (Excel)", _excel_bytes(rows) if rows else b"",
-                               "cvtheque_sothema.xlsx",
-                               "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                               icon=":material/table_view:", disabled=not rows, key="data_xlsx",
-                               on_click=_log_export, args=("export_excel", len(rows)))
-            if stats.get("backend") != "supabase":
-                if st.button("Préparer une sauvegarde SQLite", icon=":material/backup:", key="data_backup_prepare"):
-                    st.session_state["so_backup"] = store.backup_bytes()
-        if stats.get("backend") != "supabase" and st.session_state.get("so_backup"):
-            st.download_button("Télécharger la sauvegarde", st.session_state["so_backup"],
-                               f"sothema_backup_{datetime.now():%Y%m%d_%H%M}.db", "application/octet-stream",
-                               icon=":material/download:", type="primary", key="data_backup_dl",
-                               on_click=_backup_downloaded)
-        elif stats.get("backend") == "supabase":
-            st.info("Les sauvegardes hébergées sont gérées depuis Supabase. Vérifiez le plan de sauvegarde du projet et exportez régulièrement les données de test.",
-                    title="Sauvegarde Supabase", icon=":material/cloud_done:")
-        with st.container(border=True, key="card-settings-purge"):
-            st.subheader("Réinitialisation & Purge de la base")
-            st.caption("Si les CV importés sont de mauvaise qualité ou correspondent à un dataset de test, vous pouvez vider la base en un clic pour repartir de zéro tout en conservant votre compte administrateur RH.")
-            if st.button("Purger tous les dossiers de la CVthèque", icon=":material/delete_forever:", key="purge_cvtheque_btn"):
-                confirm_purge_all()
-        with st.container(border=True, key="card-settings-engine"):
-            st.subheader("État des moteurs d'extraction")
-            capabilities = document_extractor.runtime_capabilities()
-            st.html('<dl class="so-kv">' + "".join(
-                f"<dt>{esc(label)}</dt><dd>{':green-badge[Disponible]' if capabilities[key] else ':orange-badge[Non installé — revue manuelle]'}</dd>"
-                for key, label in (("pdftotext", "pdftotext / texte PDF"), ("poppler", "Poppler / rendu de pages"), ("tesseract", "Tesseract / OCR")
-            )) + "</dl>")
-            st.caption("Les CV PDF/DOCX textuels et conçus avec des colonnes/tableaux ne dépendent pas de l'OCR. "
-                       "Les pages image nécessitent Tesseract ; sans lui, elles sont signalées et aucun champ n'est inventé.")
-        st.caption("Les exports et sauvegardes contiennent des données personnelles : stockez-les sur un emplacement "
-                   "sécurisé.")
-
-
-def _backup_downloaded():
-    st.session_state.pop("so_backup", None)
-    store.log_event("backup_downloaded", actor=actor())
-
-
-def _excel_bytes(rows):
-    buffer = io.BytesIO()
-    with pd.ExcelWriter(buffer, engine="openpyxl") as writer:
-        export_frame(rows).to_excel(writer, index=False, sheet_name="CVthèque")
-    return buffer.getvalue()
-
-
-def _settings_accounts():
-    left, right = st.columns([6, 5])
-    with left, st.container(border=True, key="card-settings-accounts"):
-        st.subheader("Comptes autorisés")
-        accounts = list_admins()
-        st.dataframe(pd.DataFrame([{"E-mail": a["email"] if isinstance(a, dict) else a[0],
-                                    "Créé le": a["created_at"] if isinstance(a, dict) else a[1]}
-                                   for a in accounts]), hide_index=True,
-                     alt="Comptes autorisés")
-        st.caption("Les mots de passe sont stockés sous forme de hachage PBKDF2-SHA256 salé ; ils ne sont jamais "
-                   "affichés.")
-    with right:
-        with st.container(border=True, key="card-settings-add"):
-            st.subheader("Ajouter un compte RH")
-            with st.form("so_add_account", border=False, clear_on_submit=True):
-                email = st.text_input("E-mail professionnel")
-                password = st.text_input("Mot de passe (10 caractères minimum)", type="password")
-                confirm = st.text_input("Confirmer", type="password")
-                submitted = st.form_submit_button("Créer le compte", type="primary")
-            if submitted:
-                email = email.strip().lower()
-                if not re.fullmatch(r"[\w.+-]+@[\w-]+(\.[\w-]+)+", email):
-                    st.error("Adresse e-mail invalide.")
-                elif len(password) < 10 or password != confirm:
-                    st.error("Mot de passe trop court ou confirmation différente.")
-                elif add_admin(email, password):
-                    store.log_event("admin_created", details={"email": email}, actor=actor())
-                    st.success(f"Compte {email} créé.")
-                else:
-                    st.error("Ce compte existe déjà.")
-        with st.container(border=True, key="card-settings-password"):
-            st.subheader("Changer mon mot de passe")
-            with st.form("so_change_pw", border=False, clear_on_submit=True):
-                current = st.text_input("Mot de passe actuel", type="password")
-                new = st.text_input("Nouveau mot de passe", type="password")
-                confirm = st.text_input("Confirmer le nouveau mot de passe", type="password")
-                submitted = st.form_submit_button("Mettre à jour")
-            if submitted:
-                if len(new) < 10 or new != confirm:
-                    st.error("Nouveau mot de passe trop court ou confirmation différente.")
-                elif update_admin_password(actor(), current, new):
-                    store.log_event("password_changed", actor=actor())
-                    st.success("Mot de passe mis à jour.")
-                else:
-                    st.error("Mot de passe actuel incorrect.")
-
-
-def _settings_ethics(app):
-    principles = [
-        (":material/person_check:", "RH dans la boucle", "Les scores et analyses sont des recommandations. Aucun rejet "
-         "ni aucune invitation automatique ; chaque analyse est validée explicitement par un recruteur."),
-        (":material/fact_check:", "Transparence", "Chaque élément extrait est relié à sa citation exacte et à sa ligne "
-         "dans le CV ; la pondération du score est publique."),
-        (":material/balance:", "Équité", "Âge, genre, nationalité, situation familiale et photo sont retirés du texte "
-         "évalué et ignorés dans la recherche."),
-        (":material/lock:", "Protection des données", "SQLite local en développement, Supabase Postgres et Storage privés en hébergement. Les fournisseurs IA sont optionnels, reçoivent "
-         "un texte pseudonymisé et leurs clés ne sont jamais affichées."),
-    ]
-    cols = st.columns(4)
-    for col, (icon, title, body) in zip(cols, principles):
-        with col, st.container(border=True, key=f"card-ethics-{title}", height="stretch"):
-            st.markdown(f"#### {icon} {title}")
-            st.caption(body)
-    left, right = st.columns(2)
-    with left, st.container(border=True, key="card-ethics-weights"):
-        st.subheader("Pondération du score local")
-        st.dataframe(pd.DataFrame([{"Composante": name, "Poids": f"{weight} %"} for _, name, weight in SECTION_WEIGHTS]),
-                     hide_index=True, alt="Pondération du score")
-        st.caption("Source : utils/resume_analyzer.py (ResumeAnalyzer.analyze_resume). Le score mesure la structure "
-                   "et la complétude du CV, pas la valeur d'une personne.")
-    with right, st.container(border=True, key="card-ethics-providers"):
-        st.subheader("Fournisseurs IA")
-        st.dataframe(pd.DataFrame([{"Fournisseur": name, "Statut": "Clé configurée" if ok else "Clé manquante",
-                                    "Modèle": model or "—"} for name, ok, model in ai_providers(app)]),
-                     hide_index=True, alt="Fournisseurs IA")
-        st.caption("Les clés sont lues depuis utils/.env et ne sont jamais stockées en base ni affichées.")
