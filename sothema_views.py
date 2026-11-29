@@ -45,6 +45,7 @@ _FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
 # also used by the rest of the application).
 _DUPLICATE_CHECK_TIMEOUT_SECONDS = 15.0
 _EVENT_LOG_TIMEOUT_SECONDS = 5.0
+_AI_PROFILE_TIMEOUT_SECONDS = 60.0
 
 
 def _run_with_timeout(function, *args, timeout=_DUPLICATE_CHECK_TIMEOUT_SECONDS, **kwargs):
@@ -1252,8 +1253,17 @@ def prepare_file(app, filename, data, role_info, criteria_label, use_ai, say):
         analysis["photo"] = photo
     if use_ai and app.ai_analyzer.profile_extraction_available:
         say(f"Extraction du profil par {app.ai_analyzer.profile_extraction_provider}, vérifiée contre le texte source…")
-        result = app.ai_analyzer.extract_profile_from_document(
-            name, data, raw, header_context=quality.profile_header_context(extraction))
+        try:
+            result = _run_with_timeout(
+                app.ai_analyzer.extract_profile_from_document,
+                name, data, raw, header_context=quality.profile_header_context(extraction),
+                timeout=_AI_PROFILE_TIMEOUT_SECONDS,
+            )
+        except TimeoutError:
+            result = {"error": "Le profil IA a dépassé le délai de 60 secondes ; les données locales sont conservées."}
+            say(":orange[Extraction IA interrompue après 60 secondes ; poursuite avec l'analyse locale…]")
+        except Exception:
+            result = {"error": "L'extraction IA a échoué ; les données locales sont conservées."}
         if result.get("profile"):
             try:
                 analysis = quality.apply_ai_profile(analysis, result["profile"], raw,
@@ -1651,9 +1661,12 @@ def _dossier_ai(app, row, raw_text, analysis):
                         try:
                             extraction = document_extractor.extract_document(row["source_filename"], original)
                             profile_text = extraction.display_text or extraction.normalized_text or raw_text
-                            result = app.ai_analyzer.extract_profile_from_document(
+                            result = _run_with_timeout(
+                                app.ai_analyzer.extract_profile_from_document,
                                 row["source_filename"], original, profile_text,
-                                header_context=quality.profile_header_context(extraction))
+                                header_context=quality.profile_header_context(extraction),
+                                timeout=_AI_PROFILE_TIMEOUT_SECONDS,
+                            )
                             if result.get("profile"):
                                 updated = quality.apply_ai_profile(analysis, result["profile"], profile_text,
                                                                    name_source_text=quality.profile_header_context(extraction))
