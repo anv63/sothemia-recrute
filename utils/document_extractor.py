@@ -11,6 +11,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import time
 import unicodedata
 import zipfile
 from dataclasses import asdict, dataclass, field
@@ -41,6 +42,7 @@ MAX_IMAGE_FRAMES = 12
 # on a malformed or heavily designed PDF. Keep each OCR pass bounded so the
 # import can move on to the manual review queue.
 OCR_TIMEOUT_SECONDS = 20
+OCR_PAGE_TIMEOUT_SECONDS = 30
 
 
 Progress = Callable[[str], None] | None
@@ -267,9 +269,18 @@ def _ocr_pdf_page(page, page_number: int) -> list[SourceLine]:
     try:
         import pytesseract
         from PIL import ImageOps
+        deadline = time.monotonic() + OCR_PAGE_TIMEOUT_SECONDS
+
+        def ocr_text(image, config):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return ""
+            return pytesseract.image_to_string(
+                image, config=config, timeout=max(1, min(OCR_TIMEOUT_SECONDS, remaining)))
+
         image = page.to_image(resolution=160).original
         try:
-            text = pytesseract.image_to_string(image, config="--psm 3", timeout=OCR_TIMEOUT_SECONDS)
+            text = ocr_text(image, "--psm 3")
         except (RuntimeError, subprocess.TimeoutExpired):
             text = ""
         lines = [SourceLine(line, page_number, 0, "ocr") for line in text.splitlines() if _clean_text(line)]
@@ -282,7 +293,7 @@ def _ocr_pdf_page(page, page_number: int) -> list[SourceLine]:
         header = header.resize((header.width * 3, header.height * 3))
         header = ImageOps.autocontrast(ImageOps.grayscale(header))
         try:
-            header_text = pytesseract.image_to_string(header, config="--psm 6", timeout=OCR_TIMEOUT_SECONDS)
+            header_text = ocr_text(header, "--psm 6")
         except (RuntimeError, subprocess.TimeoutExpired):
             header_text = ""
         # Low-resolution rendering can still lose white lettering on a dark or
@@ -302,8 +313,7 @@ def _ocr_pdf_page(page, page_number: int) -> list[SourceLine]:
                                      int(high_w * 0.98), int(high_h * 0.24)))
             high_header = ImageOps.autocontrast(ImageOps.grayscale(high_header))
             try:
-                header_text += "\n" + pytesseract.image_to_string(
-                    high_header, config="--psm 6", timeout=OCR_TIMEOUT_SECONDS)
+                header_text += "\n" + ocr_text(high_header, "--psm 6")
             except (RuntimeError, subprocess.TimeoutExpired):
                 pass
         existing = {_norm_key(line.text) for line in lines}
