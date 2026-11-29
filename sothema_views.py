@@ -1721,6 +1721,8 @@ def _dossier_ai(app, row, raw_text, analysis):
                                 st.rerun()
                             else:
                                 st.error(result.get("error", "Aucun profil vérifiable n'a été retourné."))
+                        except TimeoutError:
+                            st.error(f"Le profil IA n'a pas répondu après {_AI_PROFILE_TIMEOUT_SECONDS:g} secondes ; aucun champ n'a été modifié.")
                         except (ValueError, OSError, RuntimeError):
                             st.error("Profil IA non enregistré : la réextraction a échoué.")
             if configured and st.button("Lancer l'analyse IA", icon=":material/auto_awesome:", key="dossier_ai_run"):
