@@ -165,7 +165,41 @@ def test_ai_profile_extractor_surfaces_invalid_json_after_retry():
     )
     result = analyzer.extract_candidate_profile("Jane Doe")
     assert "error" in result
-    assert "JSON object" in result["error"]
+    assert "illisible" in result["error"]
+
+
+def _status_error(status, code, message):
+    import httpx
+    import openai
+    response = httpx.Response(status, request=httpx.Request("POST", "https://llm.test/v1/chat/completions"),
+                              json={"error": {"code": code, "message": message}})
+    cls = {401: openai.AuthenticationError, 403: openai.PermissionDeniedError, 429: openai.RateLimitError}[status]
+    return cls(f"Error code: {status} - {message}", response=response, body={"code": code, "message": message})
+
+
+def test_provider_errors_are_summarised_without_leaking_account_details():
+    analyzer = AIResumeAnalyzer()
+    analyzer.openai_model = "laguna-s-2.1:free"
+
+    def create(**_kwargs):
+        raise _status_error(403, "consent_required", "This key belongs to the account anv63 (ID 105548)")
+
+    analyzer.openai_client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+    error = analyzer.extract_candidate_profile("Jane Doe")["error"]
+    assert "conditions d'utilisation" in error and "laguna-s-2.1:free" in error
+    assert "anv63" not in error and "105548" not in error
+
+
+def test_nace_and_fallback_failures_are_both_reported():
+    analyzer = AIResumeAnalyzer()
+    analyzer.nace = SimpleNamespace(is_configured=True, extract_profile=lambda *_a: {"error": "Nace a refusé la requête (401)."})
+
+    def create(**_kwargs):
+        raise _status_error(429, "rate_limited", "slow down")
+
+    analyzer.openai_client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+    error = analyzer.extract_profile_from_document("cv.pdf", b"%PDF", "Jane Doe")["error"]
+    assert "Nace a refusé la requête (401)" in error and "429" in error
 
 
 def test_ai_profile_extractor_returns_profile_json(monkeypatch):

@@ -87,7 +87,10 @@ class AIResumeAnalyzer:
             result = self.nace.extract_profile(filename, content)
             if result.get("profile") or not self.openai_client:
                 return result
-            print(f"[Profile] Nace failed, falling back to OpenAI: {result.get('error')}")
+            fallback = self.extract_candidate_profile(resume_text, header_context=header_context)
+            if fallback.get("profile"):
+                return fallback
+            return {"error": f"Nace : {result.get('error')} Repli OpenAI : {fallback.get('error')}"}
         return self.extract_candidate_profile(resume_text, header_context=header_context)
     
     def extract_text_from_pdf(self, pdf_file):
@@ -203,10 +206,30 @@ FULL CV TEXT:
             if not isinstance(profile, dict):
                 return {"error": "AI profile response JSON must be an object."}
             return {"profile": profile}
-        except (json.JSONDecodeError, IndexError, AttributeError, TypeError) as exc:
-            return {"error": f"Could not parse AI profile response: {exc}"}
+        except (json.JSONDecodeError, ValueError, IndexError, AttributeError, TypeError) as exc:
+            print(f"[Profile] unreadable AI response: {type(exc).__name__}: {exc}")
+            return {"error": f"{self._openai_label()} a renvoyé une réponse illisible (objet JSON attendu)."}
         except Exception as exc:
-            return {"error": f"AI profile extraction failed: {exc}"}
+            return {"error": self._provider_error(exc)}
+
+    def _openai_label(self):
+        return f"OpenAI ({self.openai_model})"
+
+    def _provider_error(self, exc):
+        """Short, user-facing reason; the provider's message (account ids, URLs) stays in the server log."""
+        print(f"[AI] {self._openai_label()} call failed: {type(exc).__name__}: {exc}")
+        status = getattr(exc, "status_code", None)
+        code = getattr(exc, "code", None)
+        if status == 403 and code == "consent_required":
+            return (f"{self._openai_label()} refuse la requête : le fournisseur configuré (OPENAI_BASE_URL) demande "
+                    "d'accepter ses conditions d'utilisation pour ce modèle.")
+        if status in (401, 403):
+            return f"{self._openai_label()} refuse la clé API ({status}{' ' + code if code else ''})."
+        if status == 429:
+            return f"{self._openai_label()} : quota ou limite de débit atteint (429)."
+        if status:
+            return f"{self._openai_label()} a renvoyé une erreur ({status}{' ' + code if code else ''})."
+        return f"{self._openai_label()} est injoignable."
 
     @staticmethod
     def _parse_profile_json(content):
@@ -322,7 +345,7 @@ FULL CV TEXT:
             }
         
         except Exception as e:
-            return {"error": f"Analysis failed: {str(e)}"}
+            return {"error": self._provider_error(e)}
 
     
     def generate_pdf_report(self, analysis_result, candidate_name, job_role):
