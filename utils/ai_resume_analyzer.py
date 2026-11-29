@@ -199,7 +199,10 @@ class AIResumeAnalyzer:
                 )
             except Exception as exc:
                 reason = str(exc).lower()
-                if not any(token in reason for token in ("response_format", "json_object", "unsupported parameter", "unknown parameter")):
+                # OpenRouter reports upstream JSON-mode incompatibility as
+                # `400 bad_response_status_code`, even though the model can
+                # answer normally when response_format is omitted.
+                if not any(token in reason for token in ("response_format", "json_object", "unsupported parameter", "unknown parameter", "bad_response_status_code")):
                     raise
                 response = self.openai_client.chat.completions.create(
                     model=self.openai_model, messages=messages, max_tokens=1600, temperature=0,
@@ -227,7 +230,7 @@ class AIResumeAnalyzer:
                     )
                 except Exception as exc:
                     reason = str(exc).lower()
-                    if not any(token in reason for token in ("response_format", "json_object", "unsupported parameter", "unknown parameter")):
+                    if not any(token in reason for token in ("response_format", "json_object", "unsupported parameter", "unknown parameter", "bad_response_status_code")):
                         raise
                     retry = self.openai_client.chat.completions.create(
                         model=self.openai_model, messages=retry_messages, max_tokens=1600, temperature=0,
