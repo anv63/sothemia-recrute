@@ -8,6 +8,7 @@ import json
 import re
 import threading
 import time
+import uuid
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -48,6 +49,8 @@ _FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
 _DUPLICATE_CHECK_TIMEOUT_SECONDS = 15.0
 _EVENT_LOG_TIMEOUT_SECONDS = 5.0
 _AI_PROFILE_TIMEOUT_SECONDS = 60.0
+_IMPORT_JOBS = {}
+_IMPORT_JOBS_LOCK = threading.Lock()
 
 
 def _run_with_timeout(function, *args, timeout=_DUPLICATE_CHECK_TIMEOUT_SECONDS, on_wait=None, **kwargs):
@@ -1157,6 +1160,72 @@ def confirm_purge_all():
 _STEPS = ["Réception", "Extraction du texte", "Structuration", "Contrôle doublons"]
 
 
+def _start_import_job(app, filename, data, role_info, criteria, use_ai, source, audit_actor):
+    """Run one CV import outside Streamlit's request thread.
+
+    A provider that never closes its socket must not prevent the browser from
+    rendering other imports or accepting a new upload.
+    """
+    job_id = uuid.uuid4().hex
+    state = {"filename": filename, "source": source, "messages": [], "item": None, "done": False}
+    with _IMPORT_JOBS_LOCK:
+        _IMPORT_JOBS[job_id] = state
+
+    def report(message):
+        with _IMPORT_JOBS_LOCK:
+            state["messages"].append(str(message))
+            state["messages"] = state["messages"][-30:]
+
+    def run():
+        try:
+            item = prepare_file(app, filename, data, role_info, criteria, use_ai, report, audit_actor=audit_actor)
+        except Exception:
+            item = {"filename": Path(filename).name, "size": len(data or b""),
+                    "outcome": "error", "steps": 0,
+                    "message": "Import interrompu : le service n'a pas terminé."}
+        with _IMPORT_JOBS_LOCK:
+            state["item"] = item
+            state["done"] = True
+
+    threading.Thread(target=run, name=f"sothema-import-{job_id[:8]}", daemon=True).start()
+    return job_id
+
+
+def _import_jobs_view():
+    """Display and collect background imports; called from a 1-second fragment."""
+    jobs = []
+    with _IMPORT_JOBS_LOCK:
+        jobs = list(_IMPORT_JOBS.items())
+    for job_id, state in jobs:
+        with _IMPORT_JOBS_LOCK:
+            messages = list(state.get("messages") or [])
+            done = state.get("done")
+            item = state.get("item")
+        latest = messages[-1] if messages else "Import en cours…"
+        if done and item:
+            item["source"] = state.get("source") or ""
+            st.session_state.import_queue.insert(0, item)
+            with _IMPORT_JOBS_LOCK:
+                _IMPORT_JOBS.pop(job_id, None)
+            continue
+        with st.container(border=True, key=f"import-job-{job_id}"):
+            st.write(f"{state['filename']} — {latest}")
+
+
+def _render_import_jobs_and_queue():
+    _import_jobs_view()
+    _import_queue()
+
+
+if hasattr(st, "fragment"):
+    @st.fragment(run_every=1)
+    def _live_import_jobs():
+        _render_import_jobs_and_queue()
+else:
+    def _live_import_jobs():
+        _render_import_jobs_and_queue()
+
+
 def page_import(app):
     st.session_state.setdefault("import_queue", [])
     st.session_state.setdefault("uploader_round", 0)
@@ -1178,19 +1247,12 @@ def page_import(app):
         if files:
             role_info, criteria = role_from_option(app.job_roles, option)
             for uploaded in files:
-                with st.status(f"{uploaded.name} — réception", expanded=False) as status:
-                    def report(message, *, _status=status, _name=uploaded.name):
-                        _status.update(label=f"{_name} — {message}", state="running")
-                        _status.write(message)
-
-                    item = prepare_file(app, uploaded.name, uploaded.getvalue(), role_info, criteria, use_ai, report)
-                    item["source"] = source
-                    status.update(label=f"{uploaded.name} — {_QUEUE_LABEL[item['outcome']]}",
-                                  state="error" if item["outcome"] in ("error", "rejected") else "complete")
-                st.session_state.import_queue.insert(0, item)
+                _start_import_job(app, uploaded.name, uploaded.getvalue(), role_info, criteria, use_ai, source, actor())
             st.session_state.uploader_round += 1
             st.rerun()
-        _import_queue()
+        # Streamlit reruns this fragment every second while a provider is
+        # working, so a finished job appears without requiring another upload.
+        _live_import_jobs()
     _import_history()
 
 
@@ -1219,7 +1281,7 @@ _QUEUE_LABEL = {"pending": "à valider", "saved": "indexé", "duplicate": "doubl
                 "error": "erreur", "discarded": "rejeté"}
 
 
-def prepare_file(app, filename, data, role_info, criteria_label, use_ai, say):
+def prepare_file(app, filename, data, role_info, criteria_label, use_ai, say, audit_actor=None):
     """Validate → extract → analyse → duplicate check. Nothing is stored until RH validates."""
     name = Path(filename).name
     suffix = Path(name).suffix.lower().lstrip(".")
@@ -1231,7 +1293,7 @@ def prepare_file(app, filename, data, role_info, criteria_label, use_ai, say):
             _run_with_timeout(
                 store.log_event, "ingestion_failed",
                 details={"filename": name, "sha256": sha, "reason": reason},
-                actor=actor(), timeout=_EVENT_LOG_TIMEOUT_SECONDS,
+                actor=audit_actor if audit_actor is not None else actor(), timeout=_EVENT_LOG_TIMEOUT_SECONDS,
             )
         except Exception:
             pass
@@ -1328,7 +1390,8 @@ def prepare_file(app, filename, data, role_info, criteria_label, use_ai, say):
     if existing:
         try:
             _run_with_timeout(store.log_event, "duplicate_rejected", existing,
-                              {"filename": name, "existing_id": existing}, actor(),
+                              {"filename": name, "existing_id": existing},
+                              audit_actor if audit_actor is not None else actor(),
                               timeout=_EVENT_LOG_TIMEOUT_SECONDS)
         except Exception:
             pass
