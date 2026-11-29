@@ -15,8 +15,8 @@ import streamlit as st
 import ats_store as store
 import sothema_quality as quality
 from config.database import (
-    ROLES, add_admin, admin_count, admin_role, create_first_admin, delete_admin, list_admins, log_admin_action,
-    set_admin_role, update_admin_password, verify_admin,
+    MIGRATION_004_MESSAGE, ROLES, add_admin, admin_count, admin_role, create_first_admin, delete_admin, list_admins,
+    log_admin_action, roles_available, set_admin_role, update_admin_password, verify_admin,
 )
 from sothema_ui import (
     AUDIT_LABELS, avatar, brand_img, card_head, confidence_badge, empty_state, esc, field_dot, human_size, icon,
@@ -151,6 +151,15 @@ def _profile_facets(analysis, raw_text="", target_role=""):
 
 def actor():
     return st.session_state.get("current_admin_email") or ""
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def roles_ready():
+    """Whether the account-roles schema exists (cached: one probe per five minutes)."""
+    try:
+        return roles_available()
+    except Exception:
+        return True
 
 
 def current_role():
@@ -627,6 +636,8 @@ def page_dashboard(app):
             goto("import")
         if st.button("Demander à SothemIA", icon=":material/auto_awesome:", type="primary", key="dash_ask"):
             goto("assistant")
+    if is_manager() and not roles_ready():
+        st.warning(MIGRATION_004_MESSAGE + " L'historique de SothemIA n'est pas enregistré.", icon=":material/database:")
 
     rows = fetch_candidates()
     audit = store.list_audit(limit=3000)
@@ -1783,6 +1794,13 @@ def _invite_dialog():
 
 def _settings_accounts():
     accounts = [a if isinstance(a, dict) else {"email": a[0], "created_at": a[1], "role": "admin"} for a in list_admins()]
+    if not roles_ready():
+        st.warning(MIGRATION_004_MESSAGE, icon=":material/database:")
+        with st.container(border=True, key="card-accounts-flush"):
+            st.html("".join(f'<div class="so-tr" style="grid-template-columns:1fr auto"><div class="who">'
+                            f'{avatar(initials(a["email"].split("@")[0]), "sm")}<div><b>{esc(a["email"])}</b></div></div>'
+                            f'<span class="r">{tag("Actif", "sky")}</span></div>' for a in accounts))
+        return
     head, invite = st.columns([4, 1], vertical_alignment="center")
     head.html(label(plural(len(accounts), "compte")))
     if is_manager() and invite.button("Inviter", icon=":material/person_add:", type="primary", key="acc_invite"):

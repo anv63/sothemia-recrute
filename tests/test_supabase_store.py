@@ -125,3 +125,58 @@ def test_first_admin_rpc_parses_boolean_result(monkeypatch):
     assert database.create_first_admin("rh@example.com", "long-password") is False
     monkeypatch.setattr(supabase_store, "rpc", lambda *_args: SimpleNamespace(data=True))
     assert database.create_first_admin("rh@example.com", "long-password") is True
+
+
+class PreRolesAdminTable:
+    """Supabase `admin` table before migration 004: selecting `role` fails like PostgREST does."""
+
+    def __init__(self, accounts):
+        self.accounts = accounts
+        self.columns = ""
+        self.email = None
+
+    def select(self, columns, **_kwargs):
+        self.columns = columns
+        return self
+
+    def eq(self, _key, value):
+        self.email = value
+        return self
+
+    def limit(self, _n):
+        return self
+
+    def order(self, *_args, **_kwargs):
+        return self
+
+    def execute(self):
+        from postgrest.exceptions import APIError
+        if "role" in self.columns:
+            raise APIError({"message": "column admin.role does not exist", "code": "42703",
+                            "hint": None, "details": None})
+        rows = [a for a in self.accounts if self.email in (None, a["email"])]
+        return SimpleNamespace(data=[{k: a[k] for k in ("id", "email", "created_at") if k in a} for a in rows])
+
+
+def test_accounts_keep_admin_rights_before_roles_migration(monkeypatch):
+    accounts = [{"id": 1, "email": "rh@example.com", "created_at": "2026-11-01T10:00:00+00:00"}]
+    monkeypatch.setattr(supabase_store, "backend_name", lambda: "supabase")
+    monkeypatch.setattr(supabase_store, "table", lambda _name: PreRolesAdminTable(accounts))
+    assert database.admin_role("rh@example.com") == "admin"
+    assert database.admin_role("nobody@example.com") is None
+    assert database.list_admins() == [{"email": "rh@example.com", "created_at": "2026-11-01T10:00:00+00:00",
+                                       "role": "admin"}]
+    assert database.roles_available() is False
+
+
+def test_other_supabase_errors_are_not_masked(monkeypatch):
+    from postgrest.exceptions import APIError
+
+    class Broken(PreRolesAdminTable):
+        def execute(self):
+            raise APIError({"message": "permission denied", "code": "42501", "hint": None, "details": None})
+
+    monkeypatch.setattr(supabase_store, "backend_name", lambda: "supabase")
+    monkeypatch.setattr(supabase_store, "table", lambda _name: Broken([]))
+    with pytest.raises(APIError):
+        database.admin_role("rh@example.com")
