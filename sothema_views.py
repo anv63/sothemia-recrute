@@ -1317,8 +1317,29 @@ def prepare_file(app, filename, data, role_info, criteria_label, use_ai, say, au
 
     say("Extraction du texte (colonnes, tableaux, en-têtes, OCR si nécessaire)…")
     try:
-        extraction = document_extractor.extract_document(name, data, progress=say)
-        raw = extraction.display_text or extraction.normalized_text or ""
+        remote_parser = getattr(app.ai_analyzer, "nace", None)
+        parsed = None
+        if remote_parser is not None and getattr(remote_parser, "is_configured", False):
+            say("Lecture du PDF par Nace Parse (OCR et mise en page)…")
+            try:
+                parsed = _run_with_timeout(remote_parser.parse_document, name, data,
+                                           timeout=_AI_PROFILE_TIMEOUT_SECONDS)
+            except TimeoutError:
+                say(":orange[Nace Parse n'a pas répondu après 60 secondes ; OCR local utilisé.]")
+        remote_text = (parsed or {}).get("text") if isinstance(parsed, dict) else None
+        if remote_text:
+            extraction = document_extractor.ExtractionResult(name, suffix or "pdf", page_count=1)
+            extraction.display_text = remote_text
+            extraction.normalized_text = remote_text
+            extraction.methods = ["nace_parse"]
+            extraction.readability_confidence = 0.9
+            raw = remote_text
+            say(":green[Nace Parse a terminé la lecture du document.]")
+        else:
+            if parsed and isinstance(parsed, dict) and parsed.get("error"):
+                say(f":orange[Nace Parse indisponible : {parsed['error']} ; OCR local utilisé.]")
+            extraction = document_extractor.extract_document(name, data, progress=say)
+            raw = extraction.display_text or extraction.normalized_text or ""
     except Exception:  # extraction libraries raise many different types
         return stop("error", "Extraction impossible : le document est illisible ou protégé.", 1)
     if not raw.strip():

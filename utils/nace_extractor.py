@@ -23,6 +23,7 @@ DEFAULT_BASE_URL = "https://console.nace.ai"
 CLIENT_HEADER = "sothemia/1"
 _WAIT_SECONDS = 90  # Nace accepts 1-100; zero-retention accounts only return results inside this wait.
 _POLL_DEADLINE_SECONDS = 150
+_PARSE_WAIT_SECONDS = 60
 
 _STRING = {"type": "string"}
 _STRINGS = {"type": "array", "items": {"type": "string"}}
@@ -158,6 +159,61 @@ class NaceProfileExtractor:
         finally:
             if workspace_id and file_id:
                 self._delete(workspace_id, file_id)
+
+    def parse_document(self, filename: str, content: bytes) -> Dict[str, Any]:
+        """Parse an uploaded document with Nace's OCR/layout parser.
+
+        This is deliberately separate from profile extraction: Nace supplies the
+        reliable Markdown/text used as the CV source, while the configured
+        profile provider still verifies fields against that source.
+        """
+        if not self.is_configured:
+            return {"error": "Nace n'est pas configuré (NACE_API_KEY)."}
+        if not content:
+            return {"error": "Le fichier du CV est vide."}
+        workspace_id = file_id = None
+        try:
+            workspace_id, file_id = self._upload(filename, content)
+            job = self._check(self.session.post(
+                f"{self.base_url}/v1/documents/parse", params={"wait_seconds": _PARSE_WAIT_SECONDS},
+                headers=self._headers(), timeout=_PARSE_WAIT_SECONDS + 15,
+                json={"source": {"type": "workspace_file", "workspace_id": workspace_id,
+                                 "file_id": file_id},
+                      "parse_mode": "high", "quality": "accurate",
+                      "ocr": {"mode": "auto"},
+                      "output": {"formats": ["markdown", "text", "blocks"],
+                                   "include_page_markers": True, "table_format": "markdown"}}))
+            result = job.get("result") if job.get("status") == "succeeded" else self._wait(job)
+            text = text_from_parse_result(result or {})
+            if not text:
+                raise NaceError("Nace n'a renvoyé aucun texte exploitable.")
+            return {"text": text, "result": result, "provider": "Nace Parse"}
+        except NaceError as exc:
+            return {"error": str(exc)}
+        except (requests.RequestException, KeyError, TypeError, ValueError) as exc:
+            print(f"[Nace] parse failed: {type(exc).__name__}: {exc}")
+            return {"error": "Le parser Nace est momentanément indisponible."}
+        finally:
+            if workspace_id and file_id:
+                self._delete(workspace_id, file_id)
+
+
+def text_from_parse_result(result: Dict[str, Any]) -> str:
+    """Extract the stable text rendering from Nace's parse result shape."""
+    document = result.get("document") if isinstance(result.get("document"), dict) else result
+    for key in ("markdown", "text"):
+        value = document.get(key) if isinstance(document, dict) else None
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    blocks = document.get("blocks") if isinstance(document, dict) else None
+    values = []
+    for block in blocks or []:
+        if not isinstance(block, dict):
+            continue
+        value = block.get("content") or block.get("text") or block.get("markdown")
+        if isinstance(value, str) and value.strip():
+            values.append(value.strip())
+    return "\n".join(values).strip()
 
 
 def profile_from_result(result: Dict[str, Any]) -> Dict[str, Any]:

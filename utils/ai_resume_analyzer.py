@@ -16,6 +16,7 @@ try:
 except ImportError:  # Optional provider; the local analyzer must still start without it.
     Anthropic = None
 from utils import document_extractor
+from utils.nace_extractor import NaceProfileExtractor
 import pdfplumber
 from pdf2image import convert_from_path
 import pytesseract
@@ -97,9 +98,9 @@ class AIResumeAnalyzer:
             if self.anthropic_api_key and Anthropic else None
         )
         self.google_model = self._setting("GOOGLE_MODEL") or "gemini-2.0-flash"
-        # Kept as an empty compatibility slot for callers that used to inject
-        # a Nace adapter. No Nace client is created or read from configuration.
-        self.nace = None
+        # Nace is used as an optional document parser. Profile extraction still
+        # uses OpenAI, Anthropic or Google; Groq remains chat-only.
+        self.nace = NaceProfileExtractor()
 
     @property
     def profile_extraction_available(self):

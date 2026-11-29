@@ -4,7 +4,7 @@ import pytest
 
 import sothema_quality as quality
 from utils import nace_extractor
-from utils.nace_extractor import NaceProfileExtractor, profile_from_result
+from utils.nace_extractor import NaceProfileExtractor, profile_from_result, text_from_parse_result
 
 CV_TEXT = """Salma Bennani
 Responsable Assurance Qualité
@@ -43,6 +43,15 @@ def test_profile_from_result_maps_citations_to_source_quotes():
     assert profile["source_quotes"]["education"] == ["Doctorat en pharmacie — Université Mohammed V",
                                                      "Master qualité — ENCG Settat"]
     assert "phone" not in profile["source_quotes"]
+
+
+def test_text_from_parse_result_reads_nace_document_renderings():
+    assert text_from_parse_result({"document": {"markdown": "# JOHN DOE\nGraphic Designer"}}) == (
+        "# JOHN DOE\nGraphic Designer")
+    assert text_from_parse_result({"document": {"blocks": [
+        {"type": "heading", "content": "JOHN DOE"},
+        {"type": "paragraph", "text": "Graphic Designer"},
+    ]}}) == "JOHN DOE\nGraphic Designer"
 
 
 def test_list_field_cited_as_a_whole_keeps_every_citation():

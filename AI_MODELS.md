@@ -14,6 +14,8 @@ The import pipeline sends locally extracted CV text to the first configured prov
 
 The response is parsed as JSON and every field is verified against the local source text before it is stored. Groq is not used by this pipeline.
 
+When `NACE_API_KEY` is configured, the import first sends the original document to Nace Document Parse with OCR and layout blocks enabled. The returned Markdown/text becomes the source checked by the profile provider. If Nace is unavailable or the key is missing, local PDF/DOCX/OCR extraction remains the fallback.
+
 ### 1. Google Gemini
 
 Google Gemini is a powerful AI model developed by Google that offers state-of-the-art natural language processing capabilities. In Smart Resume Analyzer, Gemini is used to:

@@ -35,6 +35,7 @@ Follow the "Host the proof of concept" section of `README.md`: apply the migrati
 | `OPENAI_API_KEY`, `OPENAI_MODEL`, `OPENAI_BASE_URL` (or `OPENROUTER_API_KEY`, `OPENROUTER_MODEL`, `OPENROUTER_BASE_URL`) | Optional CV profile extraction through OpenAI or an OpenAI-compatible endpoint such as OpenRouter/Laguna. |
 | `ANTHROPIC_API_KEY`, `ANTHROPIC_MODEL` | Optional fallback CV profile extraction with Claude. |
 | `GOOGLE_API_KEY`, `GOOGLE_MODEL` | Optional fallback CV profile extraction with Gemini. |
+| `NACE_API_KEY`, `NACE_BASE_URL` (or `[nace] api_key`, `base_url`) | Optional Nace Document Parse OCR/layout provider. When configured, uploaded CVs are parsed by Nace first; local extraction remains the fallback. |
 | `SOTHEMA_INGEST_API_TOKEN` | Bearer token for `ats_api.py`. |
 | `HOST`, `PORT` | Bind address of `ats_api.py` when run directly (defaults to `127.0.0.1:5000`). |
 
