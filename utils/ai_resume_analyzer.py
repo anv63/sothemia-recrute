@@ -379,11 +379,18 @@ FULL CV TEXT:
                    "generationConfig": {"temperature": 0, "maxOutputTokens": 1600, "responseMimeType": "application/json"}}
         try:
             response = None
+            deadline = time.monotonic() + 52
             for attempt in range(3):
-                response = requests.post(url, params={"key": self.google_api_key}, json=payload, timeout=45)
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                response = requests.post(url, params={"key": self.google_api_key}, json=payload,
+                                         timeout=max(1, min(20, remaining)))
                 if response.status_code not in (429, 500, 502, 503, 504) or attempt == 2:
                     break
-                time.sleep(1.5 * (attempt + 1))
+                time.sleep(min(1.5 * (attempt + 1), max(0, deadline - time.monotonic())))
+            if response is None:
+                return {"error": f"{self._google_label()} n'a pas répondu dans le délai imparti."}
             response.raise_for_status()
             body = response.json()
             parts = (((body.get("candidates") or [{}])[0].get("content") or {}).get("parts") or [])

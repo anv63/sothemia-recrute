@@ -1306,13 +1306,17 @@ def prepare_file(app, filename, data, role_info, criteria_label, use_ai, say):
                 try:
                     analysis = quality.apply_ai_profile(analysis, result["profile"], raw,
                                                         name_source_text=quality.profile_header_context(extraction))
+                    say(f":green[Réponse {ai_provider} reçue et vérifiée.]")
                 except ValueError as exc:
                     profile_warning = f"Vérification IA partielle : {exc} · validez ou rejetez manuellement."
+                    say(":orange[Réponse IA reçue, mais certains champs ne sont pas vérifiables ; poursuite avec l'OCR.]")
                 except Exception:
                     profile_warning = "Vérification IA impossible : validez ou rejetez manuellement le résultat OCR."
+                    say(":orange[Réponse IA reçue, mais sa vérification a échoué ; poursuite avec l'OCR.]")
             else:
                 profile_warning = (result.get("error", "Extraction IA du profil indisponible.") +
                                    " · validez ou rejetez manuellement le résultat OCR.")
+                say(":orange[Réponse IA terminée ; poursuite avec l'OCR et la validation manuelle.]")
 
     say("Contrôle des doublons — empreinte du fichier…")
     try:
