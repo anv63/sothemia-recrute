@@ -12,7 +12,7 @@ import streamlit as st
 import ats_store as store
 import sothema_quality as quality
 import sothema_views as views
-from sothema_ui import avatar, brand_img, esc, icon, initials, label, level, meter, ref, review_tag
+from sothema_ui import avatar, brand_img, candidate_avatar, esc, icon, initials, label, level, meter, ref, review_tag
 from utils.hr_agent import SothemaHRAgent
 
 AVATAR = "assets/brand/sothemia-logo.svg"
@@ -329,7 +329,7 @@ def _dossier_card(members):
             verify.append("Analyse du dossier pas encore validée par RH.")
         verify.append("Expériences et diplômes à confirmer en entretien.")
         blocks.append(
-            f'<div class="so-dos">{avatar(initials(r["name"], "?"), "lg")}<div><h4>{esc(r["name"] or "Nom non détecté")} '
+            f'<div class="so-dos">{candidate_avatar(r, "lg")}<div><h4>{esc(r["name"] or "Nom non détecté")} '
             f'{review_tag(r["review"], store.REVIEW_LABELS)}</h4><div class="role">{esc(views.role_line(r))}</div>'
             f'<div class="so-mono">{"&nbsp;&nbsp;".join(bits)}</div></div>'
             f'<div class="fit">{label("Score indicatif")}<div style="margin-top:6px">{meter(r["score"] or 0)}'
