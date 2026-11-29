@@ -199,6 +199,17 @@ def enforce_session():
         st.session_state["so_flash_login"] = "Session expirée après 30 minutes d'inactivité. Reconnectez-vous."
         st.rerun()
     st.session_state["so_last_seen"] = now
+    # Revoked or demoted accounts lose their rights on the next interaction, not at session expiry.
+    try:
+        role = admin_role(actor())
+    except Exception:
+        return
+    if role is None:
+        for key in list(st.session_state.keys()):
+            del st.session_state[key]
+        st.session_state["so_flash_login"] = "Votre accès a été retiré. Contactez un administrateur RH."
+        st.rerun()
+    st.session_state["current_role"] = role
 
 
 def md(text):
