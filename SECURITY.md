@@ -10,7 +10,7 @@ Do not commit or upload:
 
 - `utils/.env` or any API key;
 - passwords, access tokens, private keys, or certificates;
-- `resume_data.db`, `resume_analysis.db`, `feedback/feedback.db`, or any SQLite backup;
+- `resume_data.db` or any SQLite backup;
 - uploaded CVs, the `Data/` corpus, exports, logs, screenshots with candidate data, or local test databases;
 - virtual environments, compiled files, or local secrets.
 
@@ -41,11 +41,13 @@ If a credential is accidentally exposed:
 
 The application currently provides:
 
-- administrator login with salted PBKDF2-SHA256 password hashes;
-- PDF/DOCX validation and upload-size limits;
-- SHA-256 exact duplicate detection;
+- administrator login with salted PBKDF2-SHA256 password hashes, a 12-character password policy, per-account login throttling recorded in the audit log, and a 30-minute idle session timeout;
+- two roles (Administrateur RH, Recruteur): only administrators manage accounts, bulk exports, purges and deletions, and the last administrator cannot be removed or demoted;
+- PDF/DOCX/image validation, upload-size limits and a DOCX decompression-size guard;
+- SHA-256 exact duplicate detection, and HR validation before any imported CV is stored;
+- CSV/Excel exports that neutralise spreadsheet formulas from CV text;
 - transactional ATS ingestion (SQLite locally or Postgres RPC + compensating Storage cleanup when hosted);
-- token-authenticated ATS API routes (configured server-side with `SOTHEMA_INGEST_API_TOKEN`);
+- token-authenticated ATS API routes (configured server-side with `SOTHEMA_INGEST_API_TOKEN`) that bind to localhost by default, cap request sizes and never return internal error details;
 - append-only audit events;
 - protected-attribute exclusion from scoring, ranking, and search;
 - pseudonymization before optional external AI analysis;

@@ -31,9 +31,6 @@ def reset_candidates(db_path=DB_PATH, keep_admin=True):
 
         with conn:
             cursor.execute("DELETE FROM ats_candidates")
-            cursor.execute("DELETE FROM resume_data")
-            cursor.execute("DELETE FROM resume_skills")
-            cursor.execute("DELETE FROM resume_analysis")
             cursor.execute("DELETE FROM ats_audit_log WHERE action = 'candidate_ingested'")
 
             if not keep_admin:

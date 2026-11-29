@@ -129,3 +129,36 @@ def test_docx_tables_headers_and_semantic_analysis(tmp_path):
 def test_invalid_document_is_not_silently_accepted():
     result = extract_document("not-a-cv.docx", b"PK\x03\x04")
     assert result.warnings
+
+
+def _zip_bytes(members):
+    import io
+    import zipfile
+
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
+        for name, data in members:
+            archive.writestr(name, data)
+    return buffer.getvalue()
+
+
+@pytest.mark.parametrize("members,warning", [
+    ([("word/document.xml", b"0" * (26 * 1024 * 1024))], "docx_parser_error:ValueError"),
+    ([("word/document.xml", b"<w/>")] + [(f"media/{i}.bin", b"0" * (20 * 1024 * 1024)) for i in range(4)],
+     "docx_parser_error:ValueError"),
+])
+def test_docx_zip_bombs_are_rejected_before_decompression(monkeypatch, members, warning):
+    def fail_read(self, *_args, **_kwargs):
+        raise AssertionError("archive member was read")
+
+    monkeypatch.setattr("zipfile.ZipFile.read", fail_read)
+    result = extract_document("bomb.docx", _zip_bytes(members))
+    assert warning in result.warnings
+    assert not result.source_lines
+
+
+def test_docx_with_too_many_entries_is_rejected(monkeypatch):
+    monkeypatch.setattr(document_extractor, "MAX_DOCX_ENTRIES", 3)
+    members = [("word/document.xml", b"<w/>")] + [(f"f{i}.txt", b"x") for i in range(5)]
+    result = extract_document("many.docx", _zip_bytes(members))
+    assert "docx_parser_error:ValueError" in result.warnings

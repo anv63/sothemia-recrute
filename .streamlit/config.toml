@@ -1,38 +1,38 @@
-# Sothema HR Intelligence — tokens mirrored from "HR Applicant Tracking System/src/index.css".
+# SothemIA — tokens from the Figma handoff (reference-src/index.css).
 [theme]
 base = "light"
-primaryColor = "#007EB5"
-backgroundColor = "#F4F6F9"
-secondaryBackgroundColor = "#FFFFFF"
-textColor = "#0B1F3A"
-linkColor = "#007EB5"
+primaryColor = "#0F294A"
+backgroundColor = "#F7F9FB"
+secondaryBackgroundColor = "#F1F4F8"
+textColor = "#0F294A"
+linkColor = "#0284C7"
 linkUnderline = false
-borderColor = "#C9D2DE"
+borderColor = "#D4DBE5"
 showWidgetBorder = true
 showSidebarBorder = true
 baseRadius = "6px"
 buttonRadius = "6px"
 baseFontSize = 14
-font = "Inter:https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap"
+font = "Plus Jakarta Sans:https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap"
 codeFont = "IBM Plex Mono:https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&display=swap"
-headingFontSizes = ["24px", "18px", "15px", "14px", "13px", "12px"]
+headingFontSizes = ["26px", "18px", "15px", "14px", "13px", "12px"]
 headingFontWeights = [600, 600, 600, 600, 600, 600]
 metricValueFontSize = "28px"
 metricValueFontWeight = 600
-blueColor = "#007EB5"
-greenColor = "#12804F"
-orangeColor = "#A35B00"
-redColor = "#B42318"
-violetColor = "#5B4BC4"
-grayColor = "#5B6B82"
-codeBackgroundColor = "#F8FAFC"
-dataframeHeaderBackgroundColor = "#F8FAFC"
+blueColor = "#0284C7"
+greenColor = "#0284C7"
+orangeColor = "#586A80"
+redColor = "#DC2626"
+violetColor = "#1D3C63"
+grayColor = "#586A80"
+codeBackgroundColor = "#F7F9FB"
+dataframeHeaderBackgroundColor = "#F7F9FB"
 dataframeBorderColor = "#E3E8EF"
-chartCategoricalColors = ["#007EB5", "#00A5D6", "#183A73", "#12804F", "#5B4BC4", "#A35B00", "#B42318"]
+chartCategoricalColors = ["#0F294A", "#0284C7", "#1D3C63", "#8A97A9", "#D4DBE5"]
 
 [theme.sidebar]
-backgroundColor = "#FFFFFF"
-secondaryBackgroundColor = "#F4F6F9"
+backgroundColor = "#F5F7FA"
+secondaryBackgroundColor = "#FFFFFF"
 borderColor = "#E3E8EF"
 
 [client]
@@ -42,6 +42,7 @@ showErrorDetails = "none"
 [server]
 maxUploadSize = 10
 runOnSave = false
+enableXsrfProtection = true
 
 [browser]
 gatherUsageStats = false

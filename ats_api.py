@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hmac
 import json
+import logging
 import os
 from pathlib import Path
 
@@ -13,10 +14,14 @@ from utils import document_extractor
 from utils.resume_analyzer import ResumeAnalyzer
 import sothema_quality as quality
 
+logger = logging.getLogger(__name__)
 app = Flask(__name__)
+app.config["MAX_CONTENT_LENGTH"] = 11 * 1024 * 1024
 analyzer = ResumeAnalyzer()
 init_ats_db()
 MAX_UPLOAD_BYTES = 10 * 1024 * 1024
+MAX_AI_RESULT_BYTES = 64 * 1024
+AI_PROVIDERS = {"local", "openai", "anthropic", "google", "groq"}
 SUPPORTED_IMAGE_EXTENSIONS = set(getattr(document_extractor, "SUPPORTED_IMAGE_FORMATS", {}))
 SUPPORTED_UPLOAD_EXTENSIONS = {".pdf", ".docx", *(f".{extension}" for extension in SUPPORTED_IMAGE_EXTENSIONS)}
 
@@ -124,22 +129,36 @@ def upload():
                              score=int(analysis.get("ats_score") or 0), confidence=meta["confidence"])
     except DuplicateCandidateError as duplicate:
         return jsonify({"error": "Exact duplicate", "candidateId": duplicate.candidate_id}), 409
-    except Exception as exc:
-        return jsonify({"error": f"Processing failed: {exc}"}), 422
+    except Exception:
+        logger.exception("CV processing failed")
+        return jsonify({"error": "Processing failed"}), 422
     row = get_candidate(cid)
     return jsonify(candidate_json(row)), 201
 
 
 @app.post("/api/candidates/<int:cid>/ai-analysis")
 def ai_analysis(cid):
-    body = request.get_json(silent=True) or {}
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict):
+        return jsonify({"error": "A JSON object body is required"}), 400
     provider = body.get("provider", "local")
-    result = body.get("result") or {}
+    result = body.get("result", {})
+    if not isinstance(provider, str) or provider not in AI_PROVIDERS:
+        return jsonify({"error": "Unsupported provider"}), 400
+    if not isinstance(result, dict):
+        return jsonify({"error": "result must be a JSON object"}), 400
+    if len(json.dumps(result, ensure_ascii=False).encode("utf-8")) > MAX_AI_RESULT_BYTES:
+        return jsonify({"error": "result exceeds the 64 KB limit"}), 413
     if not get_candidate(cid):
         return jsonify({"error": "Candidate not found"}), 404
     save_ai_result(cid, provider, result)
     return jsonify({"ok": True, "provider": provider})
 
 
+@app.errorhandler(413)
+def payload_too_large(_error):
+    return jsonify({"error": "Request exceeds the size limit"}), 413
+
+
 if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", "5000")), debug=False)
+    app.run(host=os.environ.get("HOST", "127.0.0.1"), port=int(os.environ.get("PORT", "5000")), debug=False)
