@@ -434,6 +434,7 @@ def role_from_option(job_roles, option):
 def ai_providers(app):
     ai = app.ai_analyzer
     return [
+        ("Nace (extraction du profil)", ai.nace.is_configured, "Document AI"),
         ("OpenAI", bool(getattr(ai, "openai_client", None)), getattr(ai, "openai_model", "")),
         ("Anthropic Claude", bool(getattr(ai, "anthropic_client", None)), getattr(ai, "anthropic_model", "")),
         ("Google Gemini", bool(getattr(ai, "google_api_key", None)), ""),
@@ -1139,10 +1140,12 @@ def _import_settings(app):
             st.html(f'<div class="so-setrow"><div><b>{esc(title)}</b><span>{esc(body)}</span></div>'
                     f'<span class="so-lock">{icon("lock", 13)} Imposé</span></div>')
         st.divider()
-        ai_ready = bool(getattr(app.ai_analyzer, "openai_client", None))
+        ai = app.ai_analyzer
+        ai_ready = ai.profile_extraction_available
         use_ai = st.toggle("Extraire le profil avec l'IA", value=ai_ready, disabled=not ai_ready, key="import_ai",
-                           help="Champs présents uniquement, vérifiés contre le texte source. "
-                                + ("" if ai_ready else "Clé OpenAI non configurée sur ce serveur."))
+                           help=(f"{ai.profile_extraction_provider} lit le CV ; seuls les champs retrouvés mot pour mot "
+                                 "dans le texte source sont conservés." if ai_ready
+                                 else "Aucun service d'extraction (Nace ou OpenAI) n'est configuré sur ce serveur."))
     return source, option, use_ai
 
 
@@ -1199,9 +1202,10 @@ def prepare_file(app, filename, data, role_info, criteria_label, use_ai, say):
     if analysis.get("document_type") != "resume":
         return stop("rejected", f"Le document ne ressemble pas à un CV (type détecté : {analysis.get('document_type')}).", 2)
     profile_warning = None
-    if use_ai and getattr(app.ai_analyzer, "openai_client", None):
-        say("Extraction IA du profil, vérifiée contre le texte source…")
-        result = app.ai_analyzer.extract_candidate_profile(raw, header_context=quality.profile_header_context(extraction))
+    if use_ai and app.ai_analyzer.profile_extraction_available:
+        say(f"Extraction du profil par {app.ai_analyzer.profile_extraction_provider}, vérifiée contre le texte source…")
+        result = app.ai_analyzer.extract_profile_from_document(
+            name, data, raw, header_context=quality.profile_header_context(extraction))
         if result.get("profile"):
             try:
                 analysis = quality.apply_ai_profile(analysis, result["profile"], raw,
@@ -1246,7 +1250,7 @@ def commit_file(item, source=""):
 def ingest_file(app, filename, data, role_info, criteria_label, say, source=""):
     """Prepare and store in one step (explicit HR action, e.g. a CV attached in SothemIA)."""
     item = prepare_file(app, filename, data, role_info, criteria_label,
-                        bool(getattr(app.ai_analyzer, "openai_client", None)), say)
+                        app.ai_analyzer.profile_extraction_available, say)
     return commit_file(item, source) if item["outcome"] == "pending" else item
 
 
@@ -1567,13 +1571,16 @@ def _dossier_ai(app, row, raw_text, analysis):
     cid = row["id"]
     stored = parse_json(row["ai_analysis_json"])
     configured = bool(getattr(app.ai_analyzer, "openai_client", None))
+    extractor_ready = app.ai_analyzer.profile_extraction_available
     with st.container(border=True, key="card-dossier-ai"):
         st.html(card_head("Profil IA et analyse facultative"))
-        if not configured:
-            st.caption("Aucune clé OpenAI n'est configurée sur ce serveur : l'analyse locale reste la référence.")
+        if not configured and not extractor_ready:
+            st.caption("Aucun service d'IA n'est configuré sur ce serveur : l'analyse locale reste la référence.")
         else:
-            if st.button("Réextraire le profil avec l'IA", icon=":material/person_search:", type="primary",
-                         key="dossier_profile_reextract", help="Corrige le nom et les champs du profil sans modifier le score."):
+            if extractor_ready and st.button(
+                    "Réextraire le profil avec l'IA", icon=":material/person_search:", type="primary",
+                    key="dossier_profile_reextract",
+                    help=f"{app.ai_analyzer.profile_extraction_provider} relit le CV original ; le score n'est pas modifié."):
                 original = store.get_original_file(dict(row))
                 if not original:
                     st.error("Le CV original est indisponible : le profil n'a pas été modifié.")
@@ -1582,8 +1589,9 @@ def _dossier_ai(app, row, raw_text, analysis):
                         try:
                             extraction = document_extractor.extract_document(row["source_filename"], original)
                             profile_text = extraction.display_text or extraction.normalized_text or raw_text
-                            result = app.ai_analyzer.extract_candidate_profile(
-                                profile_text, header_context=quality.profile_header_context(extraction))
+                            result = app.ai_analyzer.extract_profile_from_document(
+                                row["source_filename"], original, profile_text,
+                                header_context=quality.profile_header_context(extraction))
                             if result.get("profile"):
                                 updated = quality.apply_ai_profile(analysis, result["profile"], profile_text,
                                                                    name_source_text=quality.profile_header_context(extraction))
@@ -1599,7 +1607,7 @@ def _dossier_ai(app, row, raw_text, analysis):
                                 st.error(result.get("error", "Aucun profil vérifiable n'a été retourné."))
                         except (ValueError, OSError, RuntimeError):
                             st.error("Profil IA non enregistré : la réextraction a échoué.")
-            if st.button("Lancer l'analyse IA", icon=":material/auto_awesome:", key="dossier_ai_run"):
+            if configured and st.button("Lancer l'analyse IA", icon=":material/auto_awesome:", key="dossier_ai_run"):
                 with st.spinner("Analyse IA en cours…"):
                     result = app.ai_analyzer.analyze_resume_with_openai(quality.pseudonymize(raw_text, analysis),
                                                                         job_role=row["target_role"] or None)

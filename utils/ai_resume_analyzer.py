@@ -16,6 +16,7 @@ try:
 except ImportError:  # Optional provider; the local analyzer must still start without it.
     Anthropic = None
 from utils import document_extractor
+from utils.nace_extractor import NaceProfileExtractor
 import pdfplumber
 from pdf2image import convert_from_path
 import pytesseract
@@ -64,6 +65,30 @@ class AIResumeAnalyzer:
                                     timeout=90.0, max_retries=0) if self.openai_api_key and OpenAI else None
         self.anthropic_model = os.getenv("ANTHROPIC_MODEL", "claude-3-5-haiku-latest")
         self.anthropic_client = Anthropic(api_key=self.anthropic_api_key) if self.anthropic_api_key and Anthropic else None
+        self.nace = NaceProfileExtractor()
+
+    @property
+    def profile_extraction_available(self):
+        return self.nace.is_configured or bool(self.openai_client)
+
+    @property
+    def profile_extraction_provider(self):
+        if self.nace.is_configured:
+            return "Nace"
+        return f"OpenAI · {self.openai_model}" if self.openai_client else ""
+
+    def extract_profile_from_document(self, filename, content, resume_text, header_context=""):
+        """Nace reads the original file when configured; otherwise the OpenAI text extractor is used.
+
+        Either way the result is a raw profile with source quotes, to be verified by
+        sothema_quality.apply_ai_profile against the locally extracted text.
+        """
+        if self.nace.is_configured:
+            result = self.nace.extract_profile(filename, content)
+            if result.get("profile") or not self.openai_client:
+                return result
+            print(f"[Profile] Nace failed, falling back to OpenAI: {result.get('error')}")
+        return self.extract_candidate_profile(resume_text, header_context=header_context)
     
     def extract_text_from_pdf(self, pdf_file):
         """Compatibility wrapper around the layout-aware document extractor."""

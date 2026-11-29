@@ -126,11 +126,17 @@ storage_bucket = "candidate-cvs"
 [groq]
 api_key = "<groq-api-key>"
 model = "openai/gpt-oss-120b"
+
+# Optional: Nace Document AI for CV profile extraction
+[nace]
+api_key = "<nace-api-key>"
 ```
 
 4. Save and deploy. Root `packages.txt` requests Poppler and Tesseract system tools for PDF fallback, scanned PDF OCR, and raster-image CV OCR. Supported image formats are PNG, JPG/JPEG, TIFF, BMP, GIF and WebP. If Community Cloud cannot install a package, image-only CVs will be marked as requiring manual review.
 
 The Groq assistant is optional. For local development, set `GROQ_API_KEY` (and optionally `GROQ_MODEL`, `GROQ_BASE_URL`) in the private environment or `utils/.env`. The assistant reads only Groq-specific configuration and does not reuse `OPENAI_API_KEY`. Never enter API keys in the chat page or commit them. The assistant reads candidate data through the same SQLite/Supabase storage facade as the application and removes direct contact identifiers from content sent to Groq.
+
+AI profile extraction (name, contact, headline, location, languages, education, experience) uses [Nace Document AI](https://console.nace.ai/docs/perception/extract) when `NACE_API_KEY` (or `[nace] api_key`) is set, and falls back to OpenAI otherwise. Nace receives the original CV file under a random name, returns every field with a citation of its source text, and the file is deleted from the Nace workspace right after. Each value is then accepted only if it is found verbatim in the locally extracted CV text, and the profile stays marked for HR review. Because full CVs are sent to Nace, enable **zero retention** in the Nace console (Settings → Data retention) and confirm the processing terms before using real applicant data.
 
 5. Open the app and confirm **Paramètres → Données** reports the Supabase Postgres + Storage backend as healthy. Then create the initial RH administrator through the setup screen. No candidate or admin demo accounts are seeded.
 6. Test with synthetic CV files first: upload, exact duplicate, restart/persistence, original-file download, review/audit, and deletion. Confirm the original object disappears from the private bucket after deletion.
