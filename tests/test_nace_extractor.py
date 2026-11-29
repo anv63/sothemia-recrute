@@ -155,3 +155,12 @@ def test_analyzer_prefers_nace_and_falls_back_to_openai(monkeypatch):
     assert analyzer.extract_profile_from_document("cv.pdf", b"x", "text") == {"profile": {"name": "X"}}
     analyzer.nace = SimpleNamespace(is_configured=True, extract_profile=lambda *_a: {"profile": {"name": "N"}})
     assert analyzer.extract_profile_from_document("cv.pdf", b"x", "text") == {"profile": {"name": "N"}}
+
+
+def test_nace_configuration_enables_profile_extraction():
+    from utils.ai_resume_analyzer import AIResumeAnalyzer
+    analyzer = AIResumeAnalyzer.__new__(AIResumeAnalyzer)
+    analyzer.nace = SimpleNamespace(is_configured=True)
+    analyzer.openai_client = analyzer.anthropic_client = None
+    analyzer.google_api_key = ""
+    assert analyzer.profile_extraction_available

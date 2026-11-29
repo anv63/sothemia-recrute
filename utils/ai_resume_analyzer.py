@@ -104,7 +104,8 @@ class AIResumeAnalyzer:
 
     @property
     def profile_extraction_available(self):
-        return bool(self.openai_client or self.anthropic_client or self.google_api_key)
+        return bool(self.nace and self.nace.is_configured
+                    or self.openai_client or self.anthropic_client or self.google_api_key)
 
     @property
     def profile_extraction_provider(self):
