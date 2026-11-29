@@ -32,7 +32,8 @@ Follow the "Host the proof of concept" section of `README.md`: apply the migrati
 |---|---|
 | `[supabase] url`, `service_role_key`, `storage_bucket` (or `SOTHEMA_SUPABASE_*`) | Hosted storage. Server-only. |
 | `GROQ_API_KEY`, `GROQ_MODEL`, `GROQ_BASE_URL` (or `[groq]`) | SothemIA chat assistant (optional). |
-| `OPENAI_API_KEY`, `OPENAI_MODEL` | Optional AI profile extraction and analysis. |
+| `NACE_API_KEY`, `NACE_BASE_URL` (or `[nace] api_key`) | Preferred CV profile extraction with Nace Document AI (optional). |
+| `OPENAI_API_KEY`, `OPENAI_MODEL` | Optional AI analysis, and profile extraction when Nace is not configured. |
 | `SOTHEMA_INGEST_API_TOKEN` | Bearer token for `ats_api.py`. |
 | `HOST`, `PORT` | Bind address of `ats_api.py` when run directly (defaults to `127.0.0.1:5000`). |
 
