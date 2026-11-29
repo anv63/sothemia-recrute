@@ -45,7 +45,7 @@ _FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
 # also used by the rest of the application).
 _DUPLICATE_CHECK_TIMEOUT_SECONDS = 15.0
 _EVENT_LOG_TIMEOUT_SECONDS = 5.0
-_AI_PROFILE_TIMEOUT_SECONDS = 30.0
+_AI_PROFILE_TIMEOUT_SECONDS = 60.0
 
 
 def _run_with_timeout(function, *args, timeout=_DUPLICATE_CHECK_TIMEOUT_SECONDS, **kwargs):
@@ -1251,27 +1251,31 @@ def prepare_file(app, filename, data, role_info, criteria_label, use_ai, say):
     photo = photo_extractor.extract_portrait(name, data)
     if photo:
         analysis["photo"] = photo
-    if use_ai and app.ai_analyzer.profile_extraction_available:
-        say(f"Extraction du profil par {app.ai_analyzer.profile_extraction_provider}, vérifiée contre le texte source…")
-        try:
-            result = _run_with_timeout(
-                app.ai_analyzer.extract_profile_from_document,
-                name, data, raw, header_context=quality.profile_header_context(extraction),
-                timeout=_AI_PROFILE_TIMEOUT_SECONDS,
-            )
-        except TimeoutError:
-            result = {"error": f"Le profil IA a dépassé le délai de {_AI_PROFILE_TIMEOUT_SECONDS:g} secondes ; les données locales sont conservées."}
-            say(f":orange[Extraction IA interrompue après {_AI_PROFILE_TIMEOUT_SECONDS:g} secondes ; poursuite avec l'analyse locale…]")
-        except Exception:
-            result = {"error": "L'extraction IA a échoué ; les données locales sont conservées."}
-        if result.get("profile"):
-            try:
-                analysis = quality.apply_ai_profile(analysis, result["profile"], raw,
-                                                    name_source_text=quality.profile_header_context(extraction))
-            except ValueError as exc:
-                profile_warning = f"Profil IA ignoré : {exc}"
+    if use_ai:
+        if not app.ai_analyzer.profile_extraction_available:
+            profile_warning = "Vérification IA indisponible : validez ou rejetez manuellement le résultat OCR."
         else:
-            profile_warning = result.get("error", "Extraction IA du profil indisponible.")
+            say(f"Extraction du profil par {app.ai_analyzer.profile_extraction_provider}, vérifiée contre le texte source…")
+            try:
+                result = _run_with_timeout(
+                    app.ai_analyzer.extract_profile_from_document,
+                    name, data, raw, header_context=quality.profile_header_context(extraction),
+                    timeout=_AI_PROFILE_TIMEOUT_SECONDS,
+                )
+            except TimeoutError:
+                result = {"error": f"Le profil IA n'a pas répondu après {_AI_PROFILE_TIMEOUT_SECONDS:g} secondes."}
+                say(f":orange[Pas de réponse IA après {_AI_PROFILE_TIMEOUT_SECONDS:g} secondes ; le CV attend votre validation.]")
+            except Exception:
+                result = {"error": "L'extraction IA a échoué."}
+            if result.get("profile"):
+                try:
+                    analysis = quality.apply_ai_profile(analysis, result["profile"], raw,
+                                                        name_source_text=quality.profile_header_context(extraction))
+                except ValueError as exc:
+                    profile_warning = f"Vérification IA partielle : {exc} · validez ou rejetez manuellement."
+            else:
+                profile_warning = (result.get("error", "Extraction IA du profil indisponible.") +
+                                   " · validez ou rejetez manuellement le résultat OCR.")
 
     say("Contrôle des doublons — empreinte du fichier…")
     try:
