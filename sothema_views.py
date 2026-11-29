@@ -7,6 +7,7 @@ import io
 import json
 import re
 import threading
+import time
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -49,7 +50,7 @@ _EVENT_LOG_TIMEOUT_SECONDS = 5.0
 _AI_PROFILE_TIMEOUT_SECONDS = 60.0
 
 
-def _run_with_timeout(function, *args, timeout=_DUPLICATE_CHECK_TIMEOUT_SECONDS, **kwargs):
+def _run_with_timeout(function, *args, timeout=_DUPLICATE_CHECK_TIMEOUT_SECONDS, on_wait=None, **kwargs):
     """Run one storage operation without allowing the UI thread to hang.
 
     The worker is deliberately a daemon: an HTTP request that ignores its
@@ -65,9 +66,31 @@ def _run_with_timeout(function, *args, timeout=_DUPLICATE_CHECK_TIMEOUT_SECONDS,
         except Exception as exc:  # storage clients expose several exception types
             failure.append(exc)
 
-    worker = threading.Thread(target=invoke, name="sothema-storage-check", daemon=True)
+    worker = threading.Thread(target=invoke, name="sothema-time-limited-operation", daemon=True)
     worker.start()
-    worker.join(max(0.0, float(timeout)))
+    # Poll in short intervals so a long model request can report progress in
+    # the Streamlit status card.  The callback always runs on the UI thread;
+    # callback failures must never turn a completed operation into an import
+    # error.
+    limit = max(0.0, float(timeout))
+    started = time.monotonic()
+    last_report = -1
+    while worker.is_alive():
+        elapsed = time.monotonic() - started
+        remaining = max(0.0, limit - elapsed)
+        worker.join(min(0.25, remaining) if remaining else 0)
+        if not worker.is_alive():
+            break
+        if on_wait:
+            elapsed_seconds = int(elapsed)
+            if elapsed_seconds != last_report:
+                last_report = elapsed_seconds
+                try:
+                    on_wait(elapsed, remaining)
+                except Exception:
+                    pass
+        if elapsed >= limit:
+            break
     if worker.is_alive():
         raise TimeoutError(f"Storage operation exceeded {timeout:g}s")
     if failure:
@@ -1256,24 +1279,37 @@ def prepare_file(app, filename, data, role_info, criteria_label, use_ai, say):
         if not app.ai_analyzer.profile_extraction_available:
             profile_warning = "Vérification IA indisponible : validez ou rejetez manuellement le résultat OCR."
         else:
-            say(f"Extraction du profil par {app.ai_analyzer.profile_extraction_provider}, vérifiée contre le texte source…")
+            ai_provider = app.ai_analyzer.profile_extraction_provider
+            ai_timeout = _AI_PROFILE_TIMEOUT_SECONDS
+            say(f"Extraction du profil par {ai_provider}, vérifiée contre le texte source…")
+            say(f":gray[Le service IA répond — délai maximal {ai_timeout:g} secondes.]")
+            def ai_wait(elapsed, remaining):
+                # Keep the status card alive and make the bounded wait obvious
+                # instead of showing a spinner with no explanation.
+                if int(elapsed) and int(elapsed) % 10 == 0:
+                    say(f":gray[{ai_provider} répond toujours — {max(0, int(remaining))} s restantes.]")
             try:
                 result = _run_with_timeout(
                     app.ai_analyzer.extract_profile_from_document,
                     name, data, raw, header_context=quality.profile_header_context(extraction),
-                    timeout=_AI_PROFILE_TIMEOUT_SECONDS,
+                    timeout=ai_timeout, on_wait=ai_wait,
                 )
             except TimeoutError:
-                result = {"error": f"Le profil IA n'a pas répondu après {_AI_PROFILE_TIMEOUT_SECONDS:g} secondes."}
-                say(f":orange[Pas de réponse IA après {_AI_PROFILE_TIMEOUT_SECONDS:g} secondes ; le CV attend votre validation.]")
+                result = {"error": f"Le profil IA n'a pas répondu après {ai_timeout:g} secondes."}
+                say(f":orange[Pas de réponse IA après {ai_timeout:g} secondes ; poursuite avec l'OCR et validation manuelle.]")
             except Exception:
                 result = {"error": "L'extraction IA a échoué."}
+                say(":orange[L'extraction IA a échoué ; poursuite avec l'OCR et validation manuelle.]")
+            if not isinstance(result, dict):
+                result = {"error": "Réponse IA invalide."}
             if result.get("profile"):
                 try:
                     analysis = quality.apply_ai_profile(analysis, result["profile"], raw,
                                                         name_source_text=quality.profile_header_context(extraction))
                 except ValueError as exc:
                     profile_warning = f"Vérification IA partielle : {exc} · validez ou rejetez manuellement."
+                except Exception:
+                    profile_warning = "Vérification IA impossible : validez ou rejetez manuellement le résultat OCR."
             else:
                 profile_warning = (result.get("error", "Extraction IA du profil indisponible.") +
                                    " · validez ou rejetez manuellement le résultat OCR.")
