@@ -177,6 +177,29 @@ def test_ai_profile_extractor_retries_openrouter_bad_response_status_without_jso
     assert "response_format" not in calls[1]
 
 
+def test_ai_profile_extractor_compacts_cv_when_openrouter_rejects_both_requests():
+    analyzer = AIResumeAnalyzer()
+    response = SimpleNamespace(
+        choices=[SimpleNamespace(message=SimpleNamespace(content='{"name":"Jane Doe"}'), finish_reason="stop")]
+    )
+    calls = []
+
+    def create(**kwargs):
+        calls.append(kwargs)
+        if len(calls) < 3:
+            raise RuntimeError("400 bad_response_status_code")
+        return response
+
+    analyzer.openai_client = SimpleNamespace(
+        chat=SimpleNamespace(completions=SimpleNamespace(create=create))
+    )
+    result = analyzer.extract_candidate_profile("Jane Doe\n" + ("OCR noise\n" * 20000))
+    assert result["profile"]["name"] == "Jane Doe"
+    assert len(calls) == 3
+    assert len(calls[1]["messages"][1]["content"]) <= 19000
+    assert len(calls[2]["messages"][1]["content"]) < len(calls[1]["messages"][1]["content"])
+
+
 def test_ai_profile_extractor_surfaces_invalid_json_after_retry():
     analyzer = AIResumeAnalyzer()
     response = SimpleNamespace(

@@ -25,6 +25,13 @@ import json
 import math
 import re
 
+_PROFILE_PROMPT_MAX_CHARS = 16000
+_PROFILE_HEADER_MAX_CHARS = 2400
+_OPENROUTER_RETRY_MARKERS = (
+    "response_format", "json_object", "unsupported parameter",
+    "unknown parameter", "bad_response_status_code",
+)
+
 
 class AIResumeAnalyzer:
     @staticmethod
@@ -186,7 +193,12 @@ class AIResumeAnalyzer:
         """Ask the configured chat model for source-faithful identity/profile fields."""
         if not resume_text or not self.openai_client:
             return {"error": "The AI profile extractor is not configured or the CV text is empty."}
-        prompt = self._profile_prompt(resume_text, header_context)
+        # A few CVs contain very large OCR output or repeated parser noise.
+        # Sending all of it to a free OpenRouter route can make the upstream
+        # provider return 400 bad_response_status_code. Keep the visual header
+        # and both ends of the CV, which covers identity and recent experience.
+        prompt_text = self._bounded_profile_text(resume_text)
+        prompt = self._profile_prompt(prompt_text, header_context)
         messages = [
             {"role": "system", "content": "Return a valid JSON object only. Extract only explicit CV facts; never infer."},
             {"role": "user", "content": prompt},
@@ -202,11 +214,26 @@ class AIResumeAnalyzer:
                 # OpenRouter reports upstream JSON-mode incompatibility as
                 # `400 bad_response_status_code`, even though the model can
                 # answer normally when response_format is omitted.
-                if not any(token in reason for token in ("response_format", "json_object", "unsupported parameter", "unknown parameter", "bad_response_status_code")):
+                if not any(token in reason for token in _OPENROUTER_RETRY_MARKERS):
                     raise
-                response = self.openai_client.chat.completions.create(
-                    model=self.openai_model, messages=messages, max_tokens=1600, temperature=0,
-                )
+                try:
+                    response = self.openai_client.chat.completions.create(
+                        model=self.openai_model, messages=messages, max_tokens=1600, temperature=0,
+                    )
+                except Exception as retry_exc:
+                    # A provider can reject the no-format retry as well when
+                    # the CV text exceeds its effective context. Try a smaller
+                    # source excerpt once before reporting the provider error.
+                    if "bad_response_status_code" not in str(retry_exc).lower():
+                        raise
+                    compact_messages = [
+                        messages[0],
+                        {"role": "user", "content": self._profile_prompt(
+                            self._bounded_profile_text(resume_text, max_chars=8000), header_context)},
+                    ]
+                    response = self.openai_client.chat.completions.create(
+                        model=self.openai_model, messages=compact_messages, max_tokens=1600, temperature=0,
+                    )
             choice = response.choices[0]
             content = choice.message.content or ""
             if isinstance(content, list):
@@ -230,11 +257,25 @@ class AIResumeAnalyzer:
                     )
                 except Exception as exc:
                     reason = str(exc).lower()
-                    if not any(token in reason for token in ("response_format", "json_object", "unsupported parameter", "unknown parameter", "bad_response_status_code")):
+                    if not any(token in reason for token in _OPENROUTER_RETRY_MARKERS):
                         raise
-                    retry = self.openai_client.chat.completions.create(
-                        model=self.openai_model, messages=retry_messages, max_tokens=1600, temperature=0,
-                    )
+                    try:
+                        retry = self.openai_client.chat.completions.create(
+                            model=self.openai_model, messages=retry_messages, max_tokens=1600, temperature=0,
+                        )
+                    except Exception as retry_exc:
+                        if "bad_response_status_code" not in str(retry_exc).lower():
+                            raise
+                        compact_retry_messages = [
+                            messages[0],
+                            {"role": "user", "content": self._profile_prompt(
+                                self._bounded_profile_text(resume_text, max_chars=8000), header_context)},
+                            retry_messages[-1],
+                        ]
+                        retry = self.openai_client.chat.completions.create(
+                            model=self.openai_model, messages=compact_retry_messages,
+                            max_tokens=1600, temperature=0,
+                        )
                 retry_choice = retry.choices[0]
                 retry_content = retry_choice.message.content or ""
                 if isinstance(retry_content, list):
@@ -256,7 +297,7 @@ class AIResumeAnalyzer:
 
     @staticmethod
     def _profile_prompt(resume_text, header_context=""):
-        header_hint = header_context.strip() or resume_text[:1800]
+        header_hint = (header_context.strip() or resume_text[:1800])[:_PROFILE_HEADER_MAX_CHARS]
         return f"""Extract a candidate profile from the CV text below.
 Return exactly one JSON object with these keys: name, email, phone, location, headline,
 linkedin, github, portfolio, languages, education, experience, profile_summary, source_quotes.
@@ -276,6 +317,20 @@ FULL CV TEXT:
 {resume_text}
 """
 
+    @staticmethod
+    def _bounded_profile_text(resume_text, max_chars=_PROFILE_PROMPT_MAX_CHARS):
+        """Keep profile extraction requests within free-route context limits."""
+        text = str(resume_text or "").strip()
+        if len(text) <= max_chars:
+            return text
+        # Identity and contact details are usually at the top; the tail keeps
+        # the latest experience and education when OCR produced a long CV.
+        head_chars = max_chars * 3 // 4
+        tail_chars = max_chars - head_chars
+        return (text[:head_chars].rstrip() +
+                "\n\n... [Texte CV tronqué pour limiter le contexte] ...\n\n" +
+                text[-tail_chars:].lstrip())
+
     def _openai_label(self):
         return f"OpenAI ({self.openai_model})"
 
@@ -292,7 +347,8 @@ FULL CV TEXT:
             response = self.anthropic_client.messages.create(
                 model=self.anthropic_model,
                 system="Return a valid JSON object only. Extract only explicit CV facts; never infer.",
-                messages=[{"role": "user", "content": self._profile_prompt(resume_text, header_context)}],
+                messages=[{"role": "user", "content": self._profile_prompt(
+                    self._bounded_profile_text(resume_text), header_context)}],
                 max_tokens=1600, temperature=0,
             )
             blocks = response.content or []
@@ -317,7 +373,8 @@ FULL CV TEXT:
         url = ("https://generativelanguage.googleapis.com/v1beta/models/"
                f"{self.google_model}:generateContent")
         payload = {"systemInstruction": {"parts": [{"text": "Return a valid JSON object only. Extract only explicit CV facts; never infer."}]},
-                   "contents": [{"role": "user", "parts": [{"text": self._profile_prompt(resume_text, header_context)}]}],
+                   "contents": [{"role": "user", "parts": [{"text": self._profile_prompt(
+                       self._bounded_profile_text(resume_text), header_context)}]}],
                    "generationConfig": {"temperature": 0, "maxOutputTokens": 1600, "responseMimeType": "application/json"}}
         try:
             response = requests.post(url, params={"key": self.google_api_key}, json=payload, timeout=45)
