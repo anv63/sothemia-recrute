@@ -28,6 +28,8 @@ PILLS = [
      "comportementales STAR."),
 ]
 THINKING = "Recherche dans la CVthèque…"
+# Dictation language: "Auto" lets Whisper detect French or English per recording.
+LANGUAGES = {"Auto": None, "FR": "fr", "EN": "en"}
 
 
 def _blank():
@@ -45,14 +47,17 @@ def _title_from(prompt):
     return text if len(text) <= 44 else text[:42].rstrip() + "…"
 
 
-def _send(prompt, title=None):
+def _send(prompt, title=None, voice=False):
     chat = _chat()
     cite = st.session_state.pop("chat_cite", None)
     if cite:
         prompt = f"(À propos du candidat #{cite[0]}) {prompt}"
     if not chat["messages"]:
         chat["title"] = title or _title_from(prompt)
-    chat["messages"].append({"role": "user", "content": prompt})
+    message = {"role": "user", "content": prompt}
+    if voice:
+        message["voice"] = True
+    chat["messages"].append(message)
     chat["pending"] = True
 
 
@@ -119,6 +124,8 @@ def render_assistant_page(app):
             if message["role"] == "user":
                 with st.chat_message("user"):
                     st.markdown(views.md(message["content"]))
+                    if message.get("voice"):
+                        st.caption(":material/mic: Dicté · transcription automatique")
             else:
                 with st.chat_message("assistant", avatar=AVATAR):
                     st.markdown(message["content"])
@@ -173,6 +180,10 @@ def _header(chat):
     with st.container(horizontal=True, vertical_alignment="center", key="chat-head"):
         st.html(f'<span class="so-chat-title">{esc(chat["title"])}</span>')
         st.space("stretch")
+        if SothemaHRAgent().is_configured:
+            st.segmented_control("Langue de la dictée", list(LANGUAGES), key="chat-lang", default="Auto",
+                                 label_visibility="collapsed", help="Langue de la dictée vocale : détection "
+                                 "automatique, français ou anglais.")
         cite = st.session_state.get("chat_cite")
         if cite:
             st.button(f"Dossier cité : {cite[1]}", icon=":material/close:", type="tertiary", key="chat-cite-clear",
@@ -211,11 +222,22 @@ def _welcome(app, agent):
 
 
 def _composer(app, inline):
-    value = st.chat_input("Demandez à SothemIA…", accept_file="multiple", key="chat-input",
-                          file_type=views.SUPPORTED_UPLOAD_EXTENSIONS)
+    agent = SothemaHRAgent()
+    value = st.chat_input("Demandez à SothemIA… ou dictez en français ou en anglais", accept_file="multiple",
+                          key="chat-input", file_type=views.SUPPORTED_UPLOAD_EXTENSIONS,
+                          accept_audio=agent.is_configured, audio_sample_rate=16000)
     if not value:
         return
     text = (value.text or "").strip()
+    audio = getattr(value, "audio", None)
+    if audio is not None:
+        with st.spinner("Transcription de la dictée…"):
+            spoken = agent.transcribe(audio.getvalue(), audio.name or "dictee.wav",
+                                      language=LANGUAGES.get(st.session_state.get("chat-lang")))
+        if spoken.get("text"):
+            text = f"{text}\n\n{spoken['text']}".strip() if text else spoken["text"]
+        else:
+            st.toast(spoken.get("error", "Transcription impossible."), icon=":material/mic_off:")
     imported = []
     for uploaded in value.files or []:
         with st.spinner(f"Import de {uploaded.name}…"):
@@ -229,7 +251,7 @@ def _composer(app, inline):
         refs = ", ".join(f"#{cid}" for cid in imported)
         text = (text + "\n\n" if text else "Présente le profil du ") + f"candidat {refs} (CV joint)."
     if text:
-        _send(text)
+        _send(text, voice=bool(audio is not None and text))
         st.rerun()
 
 
