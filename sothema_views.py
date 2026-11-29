@@ -1120,7 +1120,11 @@ def page_import(app):
             role_info, criteria = role_from_option(app.job_roles, option)
             for uploaded in files:
                 with st.status(f"{uploaded.name} — réception", expanded=False) as status:
-                    item = prepare_file(app, uploaded.name, uploaded.getvalue(), role_info, criteria, use_ai, status.write)
+                    def report(message, *, _status=status, _name=uploaded.name):
+                        _status.update(label=f"{_name} — {message}", state="running")
+                        _status.write(message)
+
+                    item = prepare_file(app, uploaded.name, uploaded.getvalue(), role_info, criteria, use_ai, report)
                     item["source"] = source
                     status.update(label=f"{uploaded.name} — {_QUEUE_LABEL[item['outcome']]}",
                                   state="error" if item["outcome"] in ("error", "rejected") else "complete")
