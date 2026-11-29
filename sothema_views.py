@@ -26,7 +26,8 @@ from sothema_ui import (
 from utils import document_extractor, photo_extractor
 
 MAX_UPLOAD_BYTES = 10 * 1024 * 1024
-SESSION_IDLE_MINUTES = 30
+SESSION_IDLE_MINUTES = 72 * 60
+SESSION_IDLE_HOURS = SESSION_IDLE_MINUTES // 60
 SUPPORTED_IMAGE_EXTENSIONS = set(getattr(document_extractor, "SUPPORTED_IMAGE_FORMATS", {}))
 SUPPORTED_UPLOAD_EXTENSIONS = ["pdf", "docx", *SUPPORTED_IMAGE_EXTENSIONS]
 LOCAL_TZ = datetime.now().astimezone().tzinfo
@@ -240,7 +241,7 @@ def enforce_session():
             pass
         for key in list(st.session_state.keys()):
             del st.session_state[key]
-        st.session_state["so_flash_login"] = "Session expirée après 30 minutes d'inactivité. Reconnectez-vous."
+        st.session_state["so_flash_login"] = f"Session expirée après {SESSION_IDLE_HOURS} heures d'inactivité. Reconnectez-vous."
         st.rerun()
     st.session_state["so_last_seen"] = now
     # Revoked or demoted accounts lose their rights on the next interaction, not at session expiry.
@@ -1765,7 +1766,7 @@ def _settings_profile():
     with st.container(border=True, key="card-set-profile"):
         st.html(f'<div class="so-menu-id" style="border:0">{avatar(initials(email.split("@")[0], "RH"), "lg")}<div>'
                 f'<b style="font-size:15px">{esc(email)}</b><span class="r">{esc(ROLES.get(current_role(), current_role()))}</span></div></div>'
-                + _setting_row("Déconnexion automatique", f"Après {SESSION_IDLE_MINUTES} minutes d'inactivité.", True)
+                + _setting_row("Déconnexion automatique", f"Après {SESSION_IDLE_HOURS} heures d'inactivité.", True)
                 + _setting_row("Langue de l'interface", "Français.", True))
     with st.container(border=True, key="card-set-password"):
         st.html(card_head("Changer mon mot de passe"))
