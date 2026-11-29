@@ -24,6 +24,7 @@ import requests
 import json
 import math
 import re
+import time
 
 _PROFILE_PROMPT_MAX_CHARS = 16000
 _PROFILE_HEADER_MAX_CHARS = 2400
@@ -377,7 +378,12 @@ FULL CV TEXT:
                        self._bounded_profile_text(resume_text), header_context)}]}],
                    "generationConfig": {"temperature": 0, "maxOutputTokens": 1600, "responseMimeType": "application/json"}}
         try:
-            response = requests.post(url, params={"key": self.google_api_key}, json=payload, timeout=45)
+            response = None
+            for attempt in range(3):
+                response = requests.post(url, params={"key": self.google_api_key}, json=payload, timeout=45)
+                if response.status_code not in (429, 500, 502, 503, 504) or attempt == 2:
+                    break
+                time.sleep(1.5 * (attempt + 1))
             response.raise_for_status()
             body = response.json()
             parts = (((body.get("candidates") or [{}])[0].get("content") or {}).get("parts") or [])

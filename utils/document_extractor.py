@@ -262,9 +262,43 @@ def _ocr_pdf_page(page, page_number: int) -> list[SourceLine]:
         return []
     try:
         import pytesseract
+        from PIL import ImageOps
         image = page.to_image(resolution=160).original
         text = pytesseract.image_to_string(image, config="--psm 3")
-        return [SourceLine(line, page_number, 0, "ocr") for line in text.splitlines() if _clean_text(line)]
+        lines = [SourceLine(line, page_number, 0, "ocr") for line in text.splitlines() if _clean_text(line)]
+        # Designed CVs often put the candidate name as white text on a coloured
+        # banner.  PSM 3 misses that banner, which leaves the AI with no name to
+        # verify. OCR an enlarged, high-contrast header as a second pass and
+        # retain the normal page OCR for the rest of the document.
+        width, height = image.size
+        header = image.crop((int(width * 0.20), 0, width, int(height * 0.30)))
+        header = header.resize((header.width * 3, header.height * 3))
+        header = ImageOps.autocontrast(ImageOps.grayscale(header))
+        header_text = pytesseract.image_to_string(header, config="--psm 6")
+        # Low-resolution rendering can still lose white lettering on a dark or
+        # saturated banner. Render only the header at higher resolution when
+        # the first passes did not produce a plausible two-word name.
+        name_re = re.compile(r"^[A-ZÀ-Ÿ][A-ZÀ-Ÿ]+(?: [A-ZÀ-Ÿ][A-ZÀ-Ÿ]+){1,3}$")
+        headings = {"RESUME", "ABOUT ME", "PRO SKILLS", "BEST AWARDS", "ADDRESS PHONE",
+                    "GRAPHIC DESIGNER", "WORK EXPERIENCE", "EDUCATION LEVEL"}
+        has_name_candidate = any(
+            name_re.fullmatch(_clean_text(line.text)) and _clean_text(line.text) not in headings
+            for line in lines
+        )
+        if not has_name_candidate:
+            high = page.to_image(resolution=300).original
+            high_w, high_h = high.size
+            high_header = high.crop((int(high_w * 0.25), int(high_h * 0.04),
+                                     int(high_w * 0.98), int(high_h * 0.24)))
+            high_header = ImageOps.autocontrast(ImageOps.grayscale(high_header))
+            header_text += "\n" + pytesseract.image_to_string(high_header, config="--psm 6")
+        existing = {_norm_key(line.text) for line in lines}
+        for line in header_text.splitlines():
+            cleaned = _clean_text(line)
+            if cleaned and _norm_key(cleaned) not in existing:
+                lines.append(SourceLine(cleaned, page_number, 0, "ocr_header"))
+                existing.add(_norm_key(cleaned))
+        return lines
     except Exception:
         return []
 

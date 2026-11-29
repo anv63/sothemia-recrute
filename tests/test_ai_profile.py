@@ -257,3 +257,21 @@ def test_ai_profile_extractor_returns_profile_json(monkeypatch):
     )
     result = analyzer.extract_candidate_profile("Jane Doe jane@example.test")
     assert result["profile"]["name"] == "Jane Doe"
+
+
+def test_google_profile_retries_transient_503(monkeypatch):
+    analyzer = AIResumeAnalyzer()
+    analyzer.google_api_key = "test-key"
+    analyzer.google_model = "gemini-4-hydrogen"
+    response = SimpleNamespace(
+        status_code=200,
+        raise_for_status=lambda: None,
+        json=lambda: {"candidates": [{"content": {"parts": [{"text": '{"name":"Jane Doe"}'}]}}]},
+    )
+    failed = SimpleNamespace(status_code=503, raise_for_status=lambda: (_ for _ in ()).throw(RuntimeError("503")))
+    calls = []
+    monkeypatch.setattr("utils.ai_resume_analyzer.requests.post", lambda *args, **kwargs: (calls.append(1) or (failed if len(calls) < 3 else response)))
+    monkeypatch.setattr("utils.ai_resume_analyzer.time.sleep", lambda _seconds: None)
+    result = analyzer._extract_candidate_profile_google("Jane Doe")
+    assert result["profile"]["name"] == "Jane Doe"
+    assert len(calls) == 3
