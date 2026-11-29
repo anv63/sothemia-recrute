@@ -139,6 +139,14 @@ def test_profile_name_rejects_ocr_job_heading():
 
     assert not plausible_name("Predictive planning")
     assert plausible_name("Jane Doe")
+    assert not plausible_name("Accounting Staff")
+
+
+def test_google_profile_ignores_thinking_parts():
+    assert AIResumeAnalyzer._google_visible_text([
+        {"text": "I should identify the person first.", "thought": True},
+        {"text": '{"name": "Jane Doe"}'},
+    ]) == '{"name": "Jane Doe"}'
 
 
 def test_ai_profile_extractor_retries_non_json_response():

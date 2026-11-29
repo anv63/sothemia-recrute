@@ -394,7 +394,7 @@ FULL CV TEXT:
             response.raise_for_status()
             body = response.json()
             parts = (((body.get("candidates") or [{}])[0].get("content") or {}).get("parts") or [])
-            content = "".join(part.get("text", "") for part in parts if isinstance(part, dict))
+            content = self._google_visible_text(parts)
             try:
                 profile = self._parse_profile_json(content.strip())
             except (json.JSONDecodeError, ValueError):
@@ -415,8 +415,7 @@ FULL CV TEXT:
                 retry_body = retry_response.json()
                 retry_parts = ((((retry_body.get("candidates") or [{}])[0].get("content") or {})
                                 .get("parts")) or [])
-                retry_content = "".join(part.get("text", "") for part in retry_parts
-                                            if isinstance(part, dict))
+                retry_content = self._google_visible_text(retry_parts)
                 profile = self._parse_profile_json(retry_content.strip())
             return {"profile": profile} if isinstance(profile, dict) else {"error": "Réponse JSON Google invalide."}
         except (json.JSONDecodeError, ValueError, IndexError, AttributeError, TypeError) as exc:
@@ -424,6 +423,18 @@ FULL CV TEXT:
             return {"error": f"{self._google_label()} a renvoyé une réponse illisible (objet JSON attendu)."}
         except Exception as exc:
             return {"error": self._provider_error_for(exc, self._google_label())}
+
+    @staticmethod
+    def _google_visible_text(parts):
+        """Keep Gemini's answer and discard Hydrogen thinking parts."""
+        visible = [part.get("text", "") for part in parts
+                   if isinstance(part, dict) and part.get("text") and not part.get("thought")]
+        # Older Gemini responses do not mark thought parts. Preserve their text
+        # rather than turning an otherwise valid response into an empty result.
+        if not visible:
+            visible = [part.get("text", "") for part in parts
+                       if isinstance(part, dict) and part.get("text")]
+        return "\n".join(visible)
 
     def _provider_error(self, exc):
         """Short, user-facing reason; the provider's message (account ids, URLs) stays in the server log."""

@@ -70,7 +70,8 @@ _NOT_A_NAME = {
     "accomplishments", "activities", "affiliations", "interests", "hobbies", "references", "controller",
     "position", "general", "generalist", "details", "background", "coursework", "certifications", "licenses",
     "publications", "awards", "honors", "strengths", "capabilities", "competencies", "key", "knowledge",
-    "schooling", "reputation", "products", "driven", "predictive", "planning", "strategic",
+    "schooling", "reputation", "products", "driven", "predictive", "planning",
+    "accounting", "staff", "strategic",
     "strategy", "so", "on", "state", "city", "country", "address",
 }
 
