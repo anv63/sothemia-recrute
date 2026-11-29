@@ -37,6 +37,10 @@ FILE_MIME_TYPES = {
 }
 MAX_IMAGE_PIXELS = 40_000_000
 MAX_IMAGE_FRAMES = 12
+# pytesseract otherwise waits forever when the tesseract subprocess gets stuck
+# on a malformed or heavily designed PDF. Keep each OCR pass bounded so the
+# import can move on to the manual review queue.
+OCR_TIMEOUT_SECONDS = 20
 
 
 Progress = Callable[[str], None] | None
@@ -264,7 +268,10 @@ def _ocr_pdf_page(page, page_number: int) -> list[SourceLine]:
         import pytesseract
         from PIL import ImageOps
         image = page.to_image(resolution=160).original
-        text = pytesseract.image_to_string(image, config="--psm 3")
+        try:
+            text = pytesseract.image_to_string(image, config="--psm 3", timeout=OCR_TIMEOUT_SECONDS)
+        except (RuntimeError, subprocess.TimeoutExpired):
+            text = ""
         lines = [SourceLine(line, page_number, 0, "ocr") for line in text.splitlines() if _clean_text(line)]
         # Designed CVs often put the candidate name as white text on a coloured
         # banner.  PSM 3 misses that banner, which leaves the AI with no name to
@@ -274,7 +281,10 @@ def _ocr_pdf_page(page, page_number: int) -> list[SourceLine]:
         header = image.crop((int(width * 0.20), 0, width, int(height * 0.30)))
         header = header.resize((header.width * 3, header.height * 3))
         header = ImageOps.autocontrast(ImageOps.grayscale(header))
-        header_text = pytesseract.image_to_string(header, config="--psm 6")
+        try:
+            header_text = pytesseract.image_to_string(header, config="--psm 6", timeout=OCR_TIMEOUT_SECONDS)
+        except (RuntimeError, subprocess.TimeoutExpired):
+            header_text = ""
         # Low-resolution rendering can still lose white lettering on a dark or
         # saturated banner. Render only the header at higher resolution when
         # the first passes did not produce a plausible two-word name.
@@ -291,7 +301,11 @@ def _ocr_pdf_page(page, page_number: int) -> list[SourceLine]:
             high_header = high.crop((int(high_w * 0.25), int(high_h * 0.04),
                                      int(high_w * 0.98), int(high_h * 0.24)))
             high_header = ImageOps.autocontrast(ImageOps.grayscale(high_header))
-            header_text += "\n" + pytesseract.image_to_string(high_header, config="--psm 6")
+            try:
+                header_text += "\n" + pytesseract.image_to_string(
+                    high_header, config="--psm 6", timeout=OCR_TIMEOUT_SECONDS)
+            except (RuntimeError, subprocess.TimeoutExpired):
+                pass
         existing = {_norm_key(line.text) for line in lines}
         for line in header_text.splitlines():
             cleaned = _clean_text(line)
@@ -341,7 +355,9 @@ def _ocr_image_frame(image, page_number: int) -> list[SourceLine]:
         import pytesseract
         from PIL import ImageOps
         prepared = ImageOps.exif_transpose(image).convert("RGB")
-        data = pytesseract.image_to_data(prepared, config="--psm 3", output_type=pytesseract.Output.DICT)
+        data = pytesseract.image_to_data(
+            prepared, config="--psm 3", output_type=pytesseract.Output.DICT,
+            timeout=OCR_TIMEOUT_SECONDS)
         grouped = {}
         for index, text in enumerate(data.get("text", [])):
             text = _clean_text(text)
