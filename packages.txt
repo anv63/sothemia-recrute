@@ -2,3 +2,4 @@ poppler-utils
 tesseract-ocr
 tesseract-ocr-eng
 tesseract-ocr-fra
+ffmpeg

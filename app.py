@@ -12,6 +12,7 @@ from ats_store import init_ats_db
 from config.database import init_database
 from config.job_roles import JOB_ROLES
 from sothema_assistant import render_assistant_page
+from sothema_interview import render_interview_page
 from sothema_ui import inject_css
 from utils.ai_resume_analyzer import AIResumeAnalyzer
 from utils.resume_analyzer import ResumeAnalyzer
@@ -54,6 +55,7 @@ class ResumeApp:
             "settings": page(views.page_settings, "Paramètres", ":material/settings:", "parametres"),
             "dossier": page(views.page_dossier, "Dossier candidat", ":material/person:", "dossier",
                             visibility="hidden"),
+            "interview": page(render_interview_page, "Entretien", ":material/mic:", "entretien", visibility="hidden"),
         }
         st.session_state["_so_pages"] = pages
         current = st.navigation(list(pages.values()), position="top")

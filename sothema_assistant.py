@@ -225,7 +225,7 @@ def _composer(app, inline):
     agent = SothemaHRAgent()
     value = st.chat_input("Demandez à SothemIA… ou dictez en français ou en anglais", accept_file="multiple",
                           key="chat-input", file_type=views.SUPPORTED_UPLOAD_EXTENSIONS,
-                          accept_audio=agent.is_configured, audio_sample_rate=16000)
+                          accept_audio=agent.is_configured, audio_sample_rate=16000, max_upload_size=25)
     if not value:
         return
     text = (value.text or "").strip()

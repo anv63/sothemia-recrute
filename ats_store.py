@@ -444,8 +444,8 @@ def update_local_analysis(candidate_id, analysis, *, score, confidence, target_r
         connection.close()
 
 
-def set_photo(candidate_id, photo):
-    """Store (or clear) the display-only portrait thumbnail inside the local analysis JSON."""
+def _mutate_analysis(candidate_id, mutate):
+    """Read-modify-write of local_analysis_json for display-only additions (photo, interviews)."""
     if backend_name() == "supabase":
         rows = supabase_store.rows(supabase_store.table("ats_candidates").select("local_analysis_json")
                                    .eq("id", candidate_id).limit(1).execute())
@@ -454,7 +454,7 @@ def set_photo(candidate_id, photo):
         analysis = rows[0].get("local_analysis_json") or {}
         if isinstance(analysis, str):
             analysis = json.loads(analysis or "{}")
-        analysis["photo"] = photo or ""
+        mutate(analysis)
         supabase_store.table("ats_candidates").update({"local_analysis_json": analysis}).eq("id", candidate_id).execute()
         return True
     connection = conn()
@@ -464,12 +464,40 @@ def set_photo(candidate_id, photo):
             if not row:
                 return False
             analysis = json.loads(row["local_analysis_json"] or "{}")
-            analysis["photo"] = photo or ""
+            mutate(analysis)
             connection.execute("UPDATE ats_candidates SET local_analysis_json=? WHERE id=?",
                                (json.dumps(analysis, ensure_ascii=False), candidate_id))
         return True
     finally:
         connection.close()
+
+
+def set_photo(candidate_id, photo):
+    """Store (or clear) the display-only portrait thumbnail inside the local analysis JSON."""
+    return _mutate_analysis(candidate_id, lambda analysis: analysis.__setitem__("photo", photo or ""))
+
+
+def add_interview(candidate_id, interview, actor=""):
+    """Append an interview report (transcript and AI report, never audio); returns its id or None."""
+    entry = dict(interview, id=uuid.uuid4().hex[:12], created_at=_now(), actor=actor or "")
+    if not _mutate_analysis(candidate_id, lambda a: a.setdefault("interviews", []).append(entry)):
+        return None
+    log_event("interview_recorded", candidate_id, {"interview": entry["id"], "duration": entry.get("duration")}, actor)
+    return entry["id"]
+
+
+def delete_interview(candidate_id, interview_id, actor=""):
+    removed = []
+
+    def mutate(analysis):
+        kept = [i for i in analysis.get("interviews") or [] if i.get("id") != interview_id]
+        removed.append(len(kept) != len(analysis.get("interviews") or []))
+        analysis["interviews"] = kept
+
+    if not _mutate_analysis(candidate_id, mutate) or not removed[0]:
+        return False
+    log_event("interview_deleted", candidate_id, {"interview": interview_id}, actor)
+    return True
 
 
 def update_profile(candidate_id, analysis, *, full_name="", email="", phone="", summary="", actor=""):

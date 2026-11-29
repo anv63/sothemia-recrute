@@ -196,6 +196,10 @@ class SothemaHRAgent:
     def is_configured(self) -> bool:
         return bool(self._client and self.api_key)
 
+    @property
+    def client(self):
+        return self._client
+
     def transcribe(self, audio: bytes, filename: str = "dictee.wav", language: Optional[str] = None) -> Dict[str, str]:
         """Speech to text with Groq Whisper; French and English are detected automatically.
 

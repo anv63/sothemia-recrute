@@ -44,6 +44,9 @@ AUDIT_LABELS = {
     "admin_role_changed": "Rôle modifié",
     "password_changed": "Mot de passe modifié",
     "photos_extracted": "Photos extraites des CV",
+    "interview_recorded": "Entretien enregistré",
+    "interview_deleted": "Entretien supprimé",
+    "interview_exported": "Rapport d'entretien téléchargé",
 }
 
 # Lucide icons (24px grid, stroke 1.5) used inside HTML fragments.
@@ -358,6 +361,26 @@ header[data-testid="stHeader"] { left: 0 !important; right: 0 !important; width:
   background: var(--surface); color: var(--muted); font: 500 11px var(--sans); white-space: nowrap; }
 .so-tag.sky { background: var(--sky-soft); color: var(--sky); border-color: #CFE7F6; }
 .so-tag.navy { background: var(--navy); color: #fff; border-color: var(--navy); }
+.so-tag.warn { background: #FDECEC; color: #B42318; border-color: #F7CFCF; }
+
+/* interview report */
+.st-key-card-iv-history button { justify-content: flex-start; }
+.st-key-card-iv-history button p { font-size: 13px; color: var(--navy); }
+.so-iv-summary { font-size: 14.5px; line-height: 1.7; color: var(--navy); margin: 4px 0 8px; }
+.so-iv-theme { margin: 12px 0 16px; }
+.so-iv-theme b { font-size: 13.5px; color: var(--navy); }
+.so-iv-theme ul, .so-iv-list { margin: 6px 0 0; padding-left: 18px; }
+.so-iv-theme li, .so-iv-list li { font-size: 13px; color: var(--muted); line-height: 1.6; }
+.so-iv-theme blockquote { margin: 8px 0 0; border-left: 2px solid #BFDDF0; padding: 2px 0 2px 12px; font-size: 13px;
+  color: var(--navy); font-style: italic; }
+.so-iv-check { padding: 10px 0; border-bottom: 1px solid var(--line); }
+.so-iv-check p { margin: 6px 0 0; font-size: 13px; color: var(--navy); line-height: 1.5; }
+.so-iv-check .cv { display: block; margin-top: 4px; font-size: 12px; color: var(--faint); }
+.so-iv-none { color: var(--faint); font-size: 13px; }
+.so-turn { padding: 8px 12px; margin: 6px 0; border-radius: 10px; background: #fff; border: 1px solid var(--line); max-width: 86%; }
+.so-turn.c { background: var(--sky-soft); border-color: #CFE7F6; margin-left: auto; }
+.so-turn .who { font: 500 10.5px var(--mono); letter-spacing: .06em; text-transform: uppercase; color: var(--faint); }
+.so-turn p { margin: 4px 0 0; font-size: 13.5px; line-height: 1.6; color: var(--navy); }
 .so-avatar { display: inline-grid; place-items: center; flex: none; border-radius: 6px; border: 1px solid var(--line);
   background: var(--surface); color: var(--navy); font-weight: 600; letter-spacing: -.01em; }
 .so-avatar.sm { width: 28px; height: 28px; font-size: 11px; }
