@@ -134,6 +134,13 @@ def test_ai_profile_extractor_parses_fenced_json():
     assert AIResumeAnalyzer._parse_profile_json('```json\n{"name":"Jane Doe"}\n```') == {"name": "Jane Doe"}
 
 
+def test_profile_name_rejects_ocr_job_heading():
+    from sothema_quality import plausible_name
+
+    assert not plausible_name("Predictive planning")
+    assert plausible_name("Jane Doe")
+
+
 def test_ai_profile_extractor_retries_non_json_response():
     analyzer = AIResumeAnalyzer()
     responses = [

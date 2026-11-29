@@ -395,7 +395,29 @@ FULL CV TEXT:
             body = response.json()
             parts = (((body.get("candidates") or [{}])[0].get("content") or {}).get("parts") or [])
             content = "".join(part.get("text", "") for part in parts if isinstance(part, dict))
-            profile = self._parse_profile_json(content.strip())
+            try:
+                profile = self._parse_profile_json(content.strip())
+            except (json.JSONDecodeError, ValueError):
+                # Gemini can occasionally ignore JSON mode while still returning
+                # a useful answer. Give it one bounded correction request before
+                # reporting an unreadable response to the recruiter.
+                remaining = deadline - time.monotonic()
+                if remaining <= 1:
+                    raise
+                retry_payload = dict(payload)
+                retry_payload["contents"] = [{"role": "user", "parts": [{"text":
+                    self._profile_prompt(self._bounded_profile_text(resume_text), header_context) +
+                    "\nReturn only one valid JSON object. Do not include markdown, prose, or code fences."}]}]
+                retry_response = requests.post(
+                    url, params={"key": self.google_api_key}, json=retry_payload,
+                    timeout=max(1, min(20, remaining)))
+                retry_response.raise_for_status()
+                retry_body = retry_response.json()
+                retry_parts = ((((retry_body.get("candidates") or [{}])[0].get("content") or {})
+                                .get("parts")) or [])
+                retry_content = "".join(part.get("text", "") for part in retry_parts
+                                            if isinstance(part, dict))
+                profile = self._parse_profile_json(retry_content.strip())
             return {"profile": profile} if isinstance(profile, dict) else {"error": "Réponse JSON Google invalide."}
         except (json.JSONDecodeError, ValueError, IndexError, AttributeError, TypeError) as exc:
             print(f"[Profile] unreadable Google response: {type(exc).__name__}: {exc}")

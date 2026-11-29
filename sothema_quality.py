@@ -70,7 +70,8 @@ _NOT_A_NAME = {
     "accomplishments", "activities", "affiliations", "interests", "hobbies", "references", "controller",
     "position", "general", "generalist", "details", "background", "coursework", "certifications", "licenses",
     "publications", "awards", "honors", "strengths", "capabilities", "competencies", "key", "knowledge",
-    "schooling", "reputation", "products", "driven", "so", "on", "state", "city", "country", "address",
+    "schooling", "reputation", "products", "driven", "predictive", "planning", "strategic",
+    "strategy", "so", "on", "state", "city", "country", "address",
 }
 
 FIELD_LABELS = {
@@ -240,6 +241,12 @@ def plausible_name(value):
         return False
     words = re.findall(r"[A-Za-zÀ-ÿ'’\-]+", value)
     if not 2 <= len(words) <= 5 or len(words) != len(value.split()):
+        return False
+    # OCR frequently promotes a section heading or job title (for example
+    # "Predictive planning") to the name field. A real name may be all caps
+    # or title-cased; a sentence-like lower-case phrase is not reliable enough
+    # to display as the candidate identity.
+    if value != value.upper() and any(not word[0].isupper() for word in words):
         return False
     return not ({w.lower() for w in words} & _NOT_A_NAME)
 
