@@ -1,7 +1,7 @@
 """Find the candidate's portrait in a CV and turn it into a small thumbnail.
 
-PDF: images placed on the first page are located with pdfplumber and cropped from a
-Poppler rendering of that page, which handles every image encoding (masks, CMYK, JPX).
+PDF: images placed on the first page are located with pdfplumber; the chosen one is decoded
+directly with pypdf, or cropped from a Poppler rendering of the page when pypdf cannot decode it.
 DOCX: images embedded in the document are read directly. Scanned/image CVs are skipped:
 the whole file is a picture and finding a face in it would need face detection.
 
@@ -52,7 +52,6 @@ def thumbnail_data_uri(image: Image.Image) -> str:
 
 def _from_pdf(content: bytes) -> Optional[Image.Image]:
     import pdfplumber
-    from pdf2image import convert_from_bytes
 
     with pdfplumber.open(io.BytesIO(content)) as pdf:
         if not pdf.pages:
@@ -70,14 +69,32 @@ def _from_pdf(content: bytes) -> Optional[Image.Image]:
                 continue
             if top > 0.55 * float(page.height):  # portraits sit in the header or the top of a sidebar
                 continue
-            candidates.append((width * height, (x0, top, x1, bottom)))
+            candidates.append((width * height, (x0, top, x1, bottom), (int(src_w), int(src_h))))
         if not candidates:
             return None
-        _, (x0, top, x1, bottom) = max(candidates)
+        _, (x0, top, x1, bottom), srcsize = max(candidates, key=lambda c: c[0])
         page_width, page_height = float(page.width), float(page.height)
+    direct = _decoded_pdf_image(content, srcsize)
+    if direct is not None:
+        return direct
+    from pdf2image import convert_from_bytes
     rendered = convert_from_bytes(content, dpi=150, first_page=1, last_page=1)[0]
     scale_x, scale_y = rendered.width / page_width, rendered.height / page_height
     return rendered.crop((int(x0 * scale_x), int(top * scale_y), int(x1 * scale_x), int(bottom * scale_y)))
+
+
+def _decoded_pdf_image(content: bytes, srcsize) -> Optional[Image.Image]:
+    """The chosen image decoded straight from the PDF (matched by pixel size); no Poppler needed."""
+    try:
+        from pypdf import PdfReader
+        for image_file in PdfReader(io.BytesIO(content)).pages[0].images:
+            image = image_file.image
+            if image is not None and tuple(image.size) == tuple(srcsize):
+                image.load()
+                return image
+    except Exception as exc:
+        print(f"[Photo] direct PDF image decode failed: {type(exc).__name__}")
+    return None
 
 
 def _docx_media_order(archive: zipfile.ZipFile) -> list[str]:
