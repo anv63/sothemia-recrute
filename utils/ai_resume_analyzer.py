@@ -78,10 +78,10 @@ class AIResumeAnalyzer:
         return f"OpenAI · {self.openai_model}" if self.openai_client else ""
 
     def extract_profile_from_document(self, filename, content, resume_text, header_context=""):
-        """Nace parses the original file to Markdown; OpenAI is the fallback.
+        """Nace reads the original file when configured; otherwise the OpenAI text extractor is used.
 
-        Extracted fields are proposals. The caller verifies them against its own
-        local CV text before any field is persisted.
+        Either way the result is a raw profile with source quotes, to be verified by
+        sothema_quality.apply_ai_profile against the locally extracted text.
         """
         if self.nace.is_configured:
             result = self.nace.extract_profile(filename, content)
