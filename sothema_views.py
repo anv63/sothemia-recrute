@@ -45,7 +45,7 @@ _FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
 # also used by the rest of the application).
 _DUPLICATE_CHECK_TIMEOUT_SECONDS = 15.0
 _EVENT_LOG_TIMEOUT_SECONDS = 5.0
-_AI_PROFILE_TIMEOUT_SECONDS = 60.0
+_AI_PROFILE_TIMEOUT_SECONDS = 30.0
 
 
 def _run_with_timeout(function, *args, timeout=_DUPLICATE_CHECK_TIMEOUT_SECONDS, **kwargs):
@@ -1260,8 +1260,8 @@ def prepare_file(app, filename, data, role_info, criteria_label, use_ai, say):
                 timeout=_AI_PROFILE_TIMEOUT_SECONDS,
             )
         except TimeoutError:
-            result = {"error": "Le profil IA a dépassé le délai de 60 secondes ; les données locales sont conservées."}
-            say(":orange[Extraction IA interrompue après 60 secondes ; poursuite avec l'analyse locale…]")
+            result = {"error": f"Le profil IA a dépassé le délai de {_AI_PROFILE_TIMEOUT_SECONDS:g} secondes ; les données locales sont conservées."}
+            say(f":orange[Extraction IA interrompue après {_AI_PROFILE_TIMEOUT_SECONDS:g} secondes ; poursuite avec l'analyse locale…]")
         except Exception:
             result = {"error": "L'extraction IA a échoué ; les données locales sont conservées."}
         if result.get("profile"):
