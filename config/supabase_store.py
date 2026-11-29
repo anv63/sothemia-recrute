@@ -58,21 +58,11 @@ def require_config():
 def _client(url: str, key: str):
     try:
         from supabase import create_client
-        from supabase.lib.client_options import ClientOptions
     except ImportError as exc:
         raise SupabaseConfigurationError(
             "Supabase backend selected but supabase package is not installed. Install requirements.txt."
         ) from exc
-    # Keep ingestion and page rendering bounded when Supabase/PostgREST is
-    # slow or temporarily unavailable. The library defaults to 120 seconds
-    # and retries, which makes a completed AI extraction look stuck in the UI.
-    options = ClientOptions(
-        postgrest_client_timeout=20,
-        postgrest_client_retry=False,
-        storage_client_timeout=30,
-        function_client_timeout=10,
-    )
-    return create_client(url, key, options=options)
+    return create_client(url, key)
 
 
 def client():
