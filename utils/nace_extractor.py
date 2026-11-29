@@ -60,7 +60,8 @@ def _setting(name: str, default: str = "") -> str:
         import streamlit as st
         for section_name in ("nace", "ai", "AI"):
             section = st.secrets.get(section_name, {})
-            value = section.get(name) or section.get(name.upper())
+            value = (section.get(name) or section.get(name.upper()) or
+                     section.get(f"NACE_{name.upper()}"))
             if value:
                 return str(value).strip()
     except Exception:
