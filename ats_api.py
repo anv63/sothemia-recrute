@@ -12,12 +12,14 @@ from flask import Flask, jsonify, request
 from ats_store import DuplicateCandidateError, backend_name, get_candidate, init_ats_db, list_candidates, save_ai_result, save_candidate
 from utils import document_extractor
 from utils.resume_analyzer import ResumeAnalyzer
+from utils.ai_resume_analyzer import AIResumeAnalyzer
 import sothema_quality as quality
 
 logger = logging.getLogger(__name__)
 app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = 11 * 1024 * 1024
 analyzer = ResumeAnalyzer()
+ai_analyzer = AIResumeAnalyzer()
 init_ats_db()
 MAX_UPLOAD_BYTES = 10 * 1024 * 1024
 MAX_AI_RESULT_BYTES = 64 * 1024
@@ -121,14 +123,45 @@ def upload():
         except ValueError as exc:
             return jsonify({"error": str(exc)}), 400
     try:
-        extraction = document_extractor.extract_document(filename, content)
-        raw = extraction.normalized_text
+        # Keep the API upload path aligned with the website importer: use the
+        # configured Nace parser first (when available), then local OCR/parser.
+        parsed = None
+        remote_parser = getattr(ai_analyzer, "nace", None)
+        if remote_parser is not None and getattr(remote_parser, "is_configured", False):
+            parsed = remote_parser.parse_document(filename, content)
+        remote_text = (parsed or {}).get("text") if isinstance(parsed, dict) else None
+        if remote_text:
+            extraction = document_extractor.ExtractionResult(filename, suffix.lstrip("."), page_count=1)
+            extraction.display_text = remote_text
+            extraction.normalized_text = remote_text
+            extraction.methods = ["nace_parse"]
+            extraction.readability_confidence = 0.9
+            raw = remote_text
+        else:
+            extraction = document_extractor.extract_document(filename, content)
+            raw = extraction.display_text or extraction.normalized_text
         if not raw.strip():
             return jsonify({"error": "Could not extract readable text", "extraction": extraction.as_dict()}), 422
         analysis = quality.prepare_analysis(raw, analyzer, extraction=extraction)
         if analysis.get("error") or analysis.get("document_type") != "resume":
             return jsonify({"error": "Document does not appear to be a CV", "document_type": analysis.get("document_type"),
                             "extraction": extraction.as_dict()}), 422
+        # Apply the same source-verified profile extraction used by direct web
+        # uploads. If no provider is configured, local extraction remains the
+        # fallback and the candidate can still be reviewed manually.
+        if ai_analyzer.profile_extraction_available:
+            profile_result = ai_analyzer.extract_profile_from_document(
+                filename, content, raw,
+                header_context=quality.profile_header_context(extraction),
+            )
+            if isinstance(profile_result, dict) and profile_result.get("profile"):
+                try:
+                    analysis = quality.apply_ai_profile(
+                        analysis, profile_result["profile"], raw,
+                        name_source_text=quality.profile_header_context(extraction),
+                    )
+                except Exception:
+                    logger.exception("Profile extraction verification failed")
         meta = analysis["sothema"]
         cid = save_candidate(filename, content, raw, analysis, full_name=meta["name"],
                              score=int(analysis.get("ats_score") or 0), confidence=meta["confidence"])
