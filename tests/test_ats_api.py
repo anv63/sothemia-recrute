@@ -23,7 +23,6 @@ def test_all_api_routes_reject_missing_or_invalid_token(client, monkeypatch, aut
     monkeypatch.setenv("SOTHEMA_INGEST_API_TOKEN", "test-secret-token")
     headers = {"Authorization": authorization} if authorization else {}
     requests = [
-        ("get", "/api/health"),
         ("get", "/api/candidates"),
         ("get", "/api/candidates/123"),
         ("post", "/api/candidates/upload"),
@@ -38,6 +37,13 @@ def test_all_api_routes_reject_missing_or_invalid_token(client, monkeypatch, aut
 def test_bearer_token_allows_health(client, monkeypatch):
     monkeypatch.setenv("SOTHEMA_INGEST_API_TOKEN", "test-secret-token")
     response = client.get("/api/health", headers={"Authorization": "Bearer test-secret-token"})
+    assert response.status_code == 200
+    assert response.json["ok"] is True
+
+
+def test_health_check_does_not_require_bearer_token(client, monkeypatch):
+    monkeypatch.setenv("SOTHEMA_INGEST_API_TOKEN", "test-secret-token")
+    response = client.get("/api/health")
     assert response.status_code == 200
     assert response.json["ok"] is True
 

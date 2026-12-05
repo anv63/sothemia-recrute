@@ -31,6 +31,11 @@ def require_api_token():
     configured_token = os.environ.get("SOTHEMA_INGEST_API_TOKEN", "")
     if not configured_token:
         return jsonify({"error": "API authentication is not configured"}), 503
+    # Render health checks cannot attach custom Authorization headers. Keep this
+    # endpoint available for process monitoring; all data and upload routes stay
+    # protected by the bearer token below.
+    if request.path == "/api/health":
+        return None
     authorization = request.headers.get("Authorization", "")
     scheme, _, supplied_token = authorization.partition(" ")
     if scheme.lower() != "bearer" or not supplied_token or not hmac.compare_digest(
